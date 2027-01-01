@@ -81,11 +81,28 @@ Everything stays in this folder. Saves are in `native-storage`, settings in `lau
 
 Do not share `launcher-art`, `textures`, `native-storage\launcher-cache` or the `shader-` files in `build\native`: they are made from your disc.
 
+## What each setting costs
+
+Measured on a tiny AMD chip with only 2 graphics cores, in the Chapter 5 dining room at 2x, not shown on a screen. With none of these on, it ran at about 153 FPS. Each row turns on just that one thing. Your numbers will differ, but the order should be about the same.
+
+| Turning on | FPS drops to |
+|---|---|
+| Ambient occlusion with the broad layer | 32 |
+| Ambient occlusion, contact only | 40 |
+| Bounced colour | 50 |
+| Ray-traced shadows | 74 |
+| 3x instead of 2x | 82 |
+| HD textures | 140 |
+| Soft shadows | 144 |
+| Anisotropic filtering 16x | 151 |
+
+Ray-traced bounced light was not part of this test. It costs the most of all settings.
+
 ## If something goes wrong
 
 - **The game stops:** the launcher shows the reason. Advanced > **Open logs** opens the folder; `report.txt` in the newest one is what a bug report needs, with your graphics card, the chapter and the room.
 - **The picture flickers or stays black:** turn off **Direct GPU presenter** on the Advanced page.
-- **Slow:** turn off ray-traced bounce first, then lower the render resolution.
+- **Slow:** choose the **Handheld** look (Advanced > First-time setup), or see [what each setting costs](#what-each-setting-costs). Ray-traced bounce costs the most of all.
 - **A file is missing:** extract the whole ZIP again and check whether your antivirus removed something.
 - Never attach disc images, saves, textures or the files named above to a report.
 
