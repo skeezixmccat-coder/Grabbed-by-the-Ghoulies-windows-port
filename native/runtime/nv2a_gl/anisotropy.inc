@@ -1,6 +1,6 @@
 // Copyright (C) 2026 skeezixmccat-coder. SPDX-License-Identifier: GPL-2.0-only
 // Optional host filtering enhancement; no guest registers or mip levels are changed.
-static unsigned g_anisotropy = 1;
+static unsigned g_anisotropy = 1, g_anisotropy_most = 1;
 static bool g_anisotropy_supported = false;
 static void Nv2aAnisotropyInit() {
     char value[16] = {}; DWORD n = GetEnvironmentVariableA("GH_ANISOTROPY",value,sizeof value);
@@ -15,6 +15,7 @@ static void Nv2aAnisotropyInit() {
         glo_check_extension("GL_EXT_texture_filter_anisotropic") || glo_check_extension("GL_ARB_texture_filter_anisotropic");
     GLfloat maximum=1;
     if(g_anisotropy_supported) glGetFloatv(GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT,&maximum);
+    g_anisotropy_most=unsigned(maximum);
     g_anisotropy=std::max(1u,std::min(requested,unsigned(maximum)));
     Nv2aGlLog("anisotropic filtering: requested %ux, effective %ux (eligible mipmapped 2D textures only)",requested,g_anisotropy);
 }

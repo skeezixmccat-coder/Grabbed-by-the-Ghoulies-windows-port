@@ -1,4 +1,4 @@
-// Modified for the Ghoulies native Windows preview, 2026-10-14 through 2026-10-19.
+// Modified for the Ghoulies native Windows port, 2026-10-14 through 2026-12-30.
 // Port integration, validation and rendering changes: see docs/PORT-PROVENANCE.md.
 /*
  * QEMU Geforce NV2A vertex shader translation

@@ -9,8 +9,8 @@ body:
   - type: input
     id: version
     attributes:
-      label: Preview version
-      description: Release name (for example "public preview rc1") or the SHA-256 of Ghoulies.exe.
+      label: Version
+      description: The number in the launcher title, for example 1.0.7.
     validations:
       required: true
   - type: input
@@ -52,7 +52,7 @@ body:
     id: options
     attributes:
       label: Graphics settings
-      description: Render resolution, 30/60fps and filtering. Does locked 30fps or Original filtering change the issue?
+      description: Render resolution, frame rate and ray tracing. Does it also happen at 30 FPS, or with the original look?
     validations:
       required: true
   - type: textarea

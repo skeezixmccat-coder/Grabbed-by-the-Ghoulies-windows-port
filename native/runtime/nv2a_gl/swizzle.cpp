@@ -2,7 +2,7 @@
 // references to the LGPL in the retained upstream notice below are replaced
 // by the GNU General Public License, version 2, for the adapted LGPL portion.
 // The upstream notice is reproduced verbatim as provenance of the original.
-// Modified for the Ghoulies native Windows preview, 2026-10-14 through 2026-10-19.
+// Modified for the Ghoulies native Windows port, 2026-10-14 through 2026-12-30.
 // Port integration, validation and rendering changes: see docs/PORT-PROVENANCE.md.
 #include "compat.h"
 /*
@@ -30,6 +30,7 @@
 
 #include <stdint.h>
 #include <string.h>
+#include <stdlib.h>
 #include "swizzle.h"
 
 /* This should be pretty straightforward.
@@ -118,7 +119,7 @@ void swizzle_box(
     }
 }
 
-void unswizzle_box(
+static void unswizzle_box_reference(
     const uint8_t *src_buf,
     unsigned int width,
     unsigned int height,
@@ -144,6 +145,43 @@ void unswizzle_box(
         }
         dst_buf += slice_pitch;
     }
+}
+
+/* Same mapping, without rebuilding every address bit by bit: subtracting the
+ * mask from a masked counter steps it to the next pattern (carry passes
+ * through the bits owned by the other axes). Added for the Ghoulies port;
+ * GH_RC3_TEXTURE_LAYOUT=1 selects the original loop. */
+template <typename Texel>
+static void unswizzle_box_step(const uint8_t *src_buf, unsigned int width, unsigned int height, unsigned int depth,
+                               uint8_t *dst_buf, unsigned int row_pitch, unsigned int slice_pitch)
+{
+    uint32_t mask_x, mask_y, mask_z;
+    generate_swizzle_masks(width, height, depth, &mask_x, &mask_y, &mask_z);
+    uint32_t oz = 0;
+    for (unsigned int z = 0; z < depth; z++, oz = (oz - mask_z) & mask_z, dst_buf += slice_pitch) {
+        uint32_t oy = 0;
+        for (unsigned int y = 0; y < height; y++, oy = (oy - mask_y) & mask_y) {
+            const uint8_t *row = src_buf + size_t(oz | oy) * sizeof(Texel);
+            uint8_t *dst = dst_buf + size_t(y) * row_pitch;
+            uint32_t ox = 0;
+            for (unsigned int x = 0; x < width; x++, ox = (ox - mask_x) & mask_x) {
+                Texel v; memcpy(&v, row + size_t(ox) * sizeof(Texel), sizeof v);
+                memcpy(dst + size_t(x) * sizeof(Texel), &v, sizeof v);
+            }
+        }
+    }
+}
+
+void unswizzle_box(const uint8_t *src_buf, unsigned int width, unsigned int height, unsigned int depth,
+                   uint8_t *dst_buf, unsigned int row_pitch, unsigned int slice_pitch, unsigned int bytes_per_pixel)
+{
+    static const bool original = [] { const char *v = getenv("GH_RC3_TEXTURE_LAYOUT"); return v && *v == '1'; }();
+    if (!original) switch (bytes_per_pixel) {
+        case 1: unswizzle_box_step<uint8_t>(src_buf, width, height, depth, dst_buf, row_pitch, slice_pitch); return;
+        case 2: unswizzle_box_step<uint16_t>(src_buf, width, height, depth, dst_buf, row_pitch, slice_pitch); return;
+        case 4: unswizzle_box_step<uint32_t>(src_buf, width, height, depth, dst_buf, row_pitch, slice_pitch); return;
+    }
+    unswizzle_box_reference(src_buf, width, height, depth, dst_buf, row_pitch, slice_pitch, bytes_per_pixel);
 }
 
 void unswizzle_rect(

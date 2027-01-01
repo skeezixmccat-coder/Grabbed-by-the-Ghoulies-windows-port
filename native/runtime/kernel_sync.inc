@@ -26,6 +26,7 @@ void SetThreadIrqlVariable(uint8_t irql) { t_irql = irql; }
 uint8_t CurrentIrqlForDsound() { return t_irql; }
 
 void MirrorIrql() {
+    if (t_kpcr_rw) { t_kpcr_rw[0x24] = t_irql; return; }   // writable view; no protection change
     if (!t_kpcr_page) return;
     DWORD old;
     VirtualProtect(t_kpcr_page, 0x1000, PAGE_READWRITE, &old);
@@ -297,7 +298,11 @@ constexpr uint32_t kGpuBusLevel = 3;
 DWORD WINAPI InterruptThread(void*) {
     CreateThreadEnv(nullptr, 0, __readfsdword(0x04));
     const ULONGLONG frame = Nv2aFieldPeriod100ns();
-    ULONGLONG next = InterruptTime100ns() + frame;
+    // Exact deadlines for high rates; GH_RC3_FIELD_PERIOD=1 restores the
+    // accumulated truncated period and RC3's phase loss after a late wake.
+    const bool exact = HighFieldRate() && !LabSwitch("GH_RC3_FIELD_PERIOD");
+    const ULONGLONG origin = InterruptTime100ns(); ULONGLONG field = 1;
+    ULONGLONG next = exact ? origin + FieldOffset100ns(field) : origin + frame;
     // High-resolution waitable timer: field edges within about 0.5 ms rather
     // than the 15.6 ms default tick; g_interrupt_wake still wakes it early.
     HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
@@ -312,11 +317,17 @@ DWORD WINAPI InterruptThread(void*) {
         }
         now = InterruptTime100ns();
         if (now >= next) {
-            Nv2aVblank(); next += frame;
+            Nv2aVblank();
+            if (exact) next = origin + FieldOffset100ns(++field); else next += frame;
             if (next < now) {
                 // T008 observes the existing late-wake reschedule; pacing is unchanged.
-                if (g_timing_audit) { ++g_audit_vblank_resyncs; g_audit_vblank_phase_lost.fetch_add(now + frame - next); }
-                next = now + frame;
+                if (g_timing_audit || rateprobe::enabled) { ++g_audit_vblank_resyncs; g_audit_vblank_phase_lost.fetch_add(now + frame - next); }
+                if (exact) {
+                    // Late fields follow at once so no game time is lost; only a
+                    // stall beyond 100 ms (debugger, sleep) is dropped.
+                    if (now - next > 1000000) while (next <= now) next = origin + FieldOffset100ns(++field);
+                }
+                else next = now + frame;
             }
         }
         for (int guard = 0; guard < 64 && Nv2aIrqAsserted(); ++guard) { if (!DeliverInterrupt(kGpuBusLevel)) break; ++g_gpu_interrupts_delivered; }

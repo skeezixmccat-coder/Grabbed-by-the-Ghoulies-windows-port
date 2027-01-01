@@ -1,13 +1,17 @@
 // NV2A command processing: PFIFO DMA pusher and PGRAPH method dispatch
 // (included by ghoulies_runtime.cpp after nv2a.inc).
 extern "C" void Nv2aOwnedLock();
+extern "C" volatile long g_owned_fence_wanted;   // a download waits for a fence (surface_owner.inc)
+extern "C" void Nv2aOwnedServiceFences();
 extern "C" void Nv2aOwnedUnlock();
 extern "C" void Nv2aOwnedFlush(uint32_t physical, uint32_t size);
 extern "C" void Nv2aGlBatchLock(bool lock);
 extern "C" void Nv2aGlTextureBarrier();
+extern "C" void Nv2aGlLiveSettings();
 extern "C" void Nv2aGlMethodArray(uint32_t subchannel, uint32_t method, const uint32_t* words, uint32_t count);
 extern "C" void Nv2aGlTransformConstants(uint32_t subchannel, uint32_t method, const uint32_t* words, uint32_t count);
 extern "C" void Nv2aGlHarvestAllForSpan();
+extern "C" bool Nv2aAbNamed(const char* name);
 //
 // The title's Direct3D writes commands into a push buffer in RAM and moves
 // the channel's DMA_PUT. A GPU thread fetches words from DMA_GET to DMA_PUT
@@ -104,6 +108,7 @@ void RunPusher() {
         bool end_batch = false, batch_locked = false;
         for (unsigned batch = 0; batch < 256 && get != put && !end_batch; ++batch) {
         if (get >= dma.limit + 1) Stop(203, "push buffer DMA_GET %#x beyond DMA limit %#x", get, dma.limit);
+        if (g_owned_fence_wanted) Nv2aOwnedServiceFences();
         {   // Fast path: a non-increasing run of Kelvin index words (ARRAY_ELEMENT16/32)
             // is appended in one call instead of one method dispatch per word.
             uint32_t run = (state >> 18) & 0x7FF;
@@ -211,12 +216,18 @@ void RunPusher() {
 }
 
 HANDLE g_gpu_ready = nullptr;
+extern "C" void Nv2aWakeGpuThread() { if (g_gpu_wake) SetEvent(g_gpu_wake); }
 extern "C" long long g_gpu_idle_ticks = 0;   // QPC ticks the GPU thread waited for work (frame timeline)
+extern "C" bool Nv2aSceneEffect();   // nv2a_gl/shader_scene.inc: takes in one effect loaded ahead
+extern "C" bool Nv2aPrepareProgress(int* done, int* total);
+static std::atomic<void (*)()> g_gpu_job{nullptr};   // one piece of work for the thread that owns the graphics context
 DWORD WINAPI GpuThread(void*) {
     Nv2aGlInit(At<uint8_t>(0x80000000u), 0x04000000u, g_pramin, 0x100000);
     SetEvent(g_gpu_ready);
     for (;;) {
-        { Nv2aProf idle(9); LARGE_INTEGER a, b; QueryPerformanceCounter(&a); WaitForSingleObject(g_gpu_wake, 50); QueryPerformanceCounter(&b); g_gpu_idle_ticks += b.QuadPart - a.QuadPart; }
+        if (void (*job)() = g_gpu_job.load()) { job(); g_gpu_job = nullptr; SetEvent(g_gpu_ready); }
+        { Nv2aProf idle(9); LARGE_INTEGER a, b; QueryPerformanceCounter(&a); while (WaitForSingleObject(g_gpu_wake, 0) != WAIT_OBJECT_0) if (!Nv2aSceneEffect()) { WaitForSingleObject(g_gpu_wake, 50); break; } QueryPerformanceCounter(&b); g_gpu_idle_ticks += b.QuadPart - a.QuadPart; }
+        Nv2aOwnedServiceFences();
         g_gpu_busy = true;
         { Nv2aProf push(8); RunPusher(); }
         g_gpu_busy = false;
@@ -255,6 +266,11 @@ std::atomic<uint64_t> g_presented_frames{0};
 bool CaptureDisabled() { static const bool off = GetEnvironmentVariableW(L"GH_NO_FRAMES", nullptr, 0) != 0; return off; }   // diagnostic runs skip frame/WAV files
 void SaveFrame(uint32_t address, uint32_t width, uint32_t height, uint32_t pitch) {
     if (g_frame_dir.empty() || CaptureDisabled()) return;
+    // Evidence captures are ~5 MB each at 2x (unbounded runs once filled the
+    // Owner's drive): the first 120 as before, then one in eight, 240 at most.
+    static unsigned calls = 0, saved = 0; ++calls;
+    if (saved >= 240 || (calls > 120 && calls % 8)) return;
+    ++saved;
     // T008 traced A/B runs keep sparse wall-clock captures instead of writing
     // every eighth frame (which would double capture load in the 60 fps arm).
     if (g_timing_trace) {
@@ -288,11 +304,15 @@ void SaveFrame(uint32_t address, uint32_t width, uint32_t height, uint32_t pitch
 }
 
 extern "C" void Nv2aDrawDumpFrame();
+// Same finished camera quaternion as photo::Take. Snapshot once per shaded
+// view on the render thread. No change to guest data or camera behaviour.
+extern "C" void GhRtCamera(float* q) { memcpy(q, At<float>(0x507018) + 3, 4 * sizeof(float)); }
 extern "C" unsigned long long g_nv2a_present_epoch = 0;
 extern "C" void Nv2aGlPresent(struct NV2AState*) {
     Nv2aProf prof(12);
     Nv2aDrawDumpFrame();
     ++g_nv2a_present_epoch;
+    Nv2aGlLiveSettings();
     ++g_frames;
     g_presented_frames.store(g_frames);
     // Called at flips with the PGRAPH lock held: must not take g_nv2a_lock (see nv2a.inc g_display_lock).
@@ -301,11 +321,11 @@ extern "C" void Nv2aGlPresent(struct NV2AState*) {
     // No scan-out is defined before AvSetDisplayMode; physical zero is the
     // title's fence/push-buffer memory, not a valid boot framebuffer.
     if (display.set && (g_present_enabled || g_frames <= 30 || g_frames % 8 == 0 || getenv("GH_FRAME_BURST"))) {
-        // Observed retail mode: 640x480, 32-bit format 0x12, pitch 2560.
+        // Observed retail modes: 640x480, 32-bit format 0x12, pitch 2560, 16:9 (0x180f0d12) or 4:3 (0x080f0d12).
         // Other modes need their own decoded dimensions/format before capture.
-        if (display.mode != 0x180f0d12 || display.format != 0x12 || display.pitch != 2560)
+        if ((display.mode != 0x180f0d12 && display.mode != 0x080f0d12) || display.format != 0x12 || display.pitch != 2560)   // 0x10000000: widescreen
             Stop(229, "frame capture mode %#x format %#x pitch %u not provided", display.mode, display.format, display.pitch);
-        PresentScanout(start,display.pitch);
+        PresentScanout(start,display.pitch,g_nv2a_present_epoch);
         // GH_FRAME_BURST=first,count additionally captures every frame in that range (diagnostic).
         static uint64_t burst_first = 0, burst_count = 0; static bool burst_read = false;
         if (!burst_read) { burst_read = true; char v[64] = {}; if (GetEnvironmentVariableA("GH_FRAME_BURST", v, sizeof v)) sscanf_s(v, "%llu,%llu", &burst_first, &burst_count); }
@@ -330,12 +350,51 @@ void GpuMethod(uint32_t subchannel, uint32_t method, uint32_t parameter) {
     Nv2aGlMethod(subchannel, method, parameter);
 }
 
+LRESULT CALLBACK PrepareNoteProc(HWND w, UINT message, WPARAM wp, LPARAM lp) {
+    if (message == WM_CLOSE || (message == WM_SYSCOMMAND && (wp & 0xfff0) == SC_CLOSE)) Stop(0, "closed while preparing effects; what is done is kept");
+    if (message == WM_CTLCOLORSTATIC) return reinterpret_cast<LRESULT>(GetSysColorBrush(COLOR_WINDOW));   // one background throughout
+    return DefWindowProcW(w, message, wp, lp);
+}
+HWND PrepareNote() {
+    wchar_t mode[16] = {}; const DWORD n = GetEnvironmentVariableW(L"GH_PRESENT", mode, 16);
+    if (!n || n >= 16 || wcscmp(mode, L"1")) return nullptr;   // hidden and headless runs stay silent
+    const int w = 460, h = 150, x = (GetSystemMetrics(SM_CXSCREEN) - w) / 2, y = (GetSystemMetrics(SM_CYSCREEN) - h) / 2;
+    HWND note = CreateWindowExW(WS_EX_TOPMOST | WS_EX_DLGMODALFRAME, L"#32770", L"Grabbed by the Ghoulies", WS_POPUP | WS_CAPTION | WS_SYSMENU, x, y, w, h, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+    if (!note) return nullptr;
+    SetWindowLongPtrW(note, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(PrepareNoteProc));
+    HWND text = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_CENTER, 10, 18, w - 36, h - 60, note, reinterpret_cast<HMENU>(1), nullptr, nullptr);
+    SendMessageW(text, WM_SETFONT, reinterpret_cast<WPARAM>(GetStockObject(DEFAULT_GUI_FONT)), TRUE);
+    ShowWindow(note, SW_SHOWNOACTIVATE);
+    return note;
+}
+// Waits for the GPU thread to finish starting, or to finish a job.
+static void WaitForGpu(bool show) {
+    // Preparing effects after a driver update can outlast the normal limit; it
+    // only counts as stuck when no effect has finished for 60 seconds.
+    HWND note = nullptr; int seen = -1, seen_total = -1; ULONGLONG moved = GetTickCount64();
+    while (WaitForSingleObject(g_gpu_ready, 50) != WAIT_OBJECT_0) {
+        int done = 0, total = 0; const bool preparing = Nv2aPrepareProgress(&done, &total);
+        if (done != seen || total != seen_total) {
+            seen = done; seen_total = total; moved = GetTickCount64();
+            if (preparing && show && !note && (total > 8 || !total)) note = PrepareNote();
+            wchar_t text[240] = L"Reading the effects on your game disc..."; if (total) swprintf(text, 240, L"Preparing effects: %d of %d", done, total);
+            wcscat_s(text, L"\n\nThis keeps play free of pauses. It happens on the first start, after a graphics driver update, and when ray tracing is first turned on.");
+            if (note) SetWindowTextW(GetDlgItem(note, 1), text);
+        }
+        MSG m; while (note && PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) { TranslateMessage(&m); DispatchMessageW(&m); }
+        if (GetTickCount64() - moved > (preparing ? 60000u : 20000u)) Stop(209, "GPU renderer did not initialise");
+    }
+    if (note) DestroyWindow(note);
+}
+static void RunGpuJob(void (*job)(), bool show) {
+    ResetEvent(g_gpu_ready); g_gpu_job = job; SetEvent(g_gpu_wake); WaitForGpu(show);
+}
 void StartGpu() {
     g_gpu_wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     g_gpu_ready = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     g_gpu_thread_handle = CreateNativeThread(0x100000, GpuThread, nullptr, false, false);
     if (!g_gpu_thread_handle) Stop(209, "cannot create GPU thread");
-    if (WaitForSingleObject(g_gpu_ready, 20000) != WAIT_OBJECT_0) Stop(209, "GPU renderer did not initialise");
+    WaitForGpu(true);
 }
 
 extern "C" void Nv2aGlDiagnostics(uint32_t* out);
@@ -360,6 +419,27 @@ uint64_t g_write_generation = 1;
 std::vector<uint64_t> g_page_generation(0x4000, 1);
 std::vector<void*> g_watch_addresses(0x4000);
 }
+// Lab comparison inside one run: GH_AB=<name> switches that change off for every
+// second group of 48 frames, so both versions meet the same fight. The renderer
+// reports its work per frame for each (pgraph FLIP_STALL).
+extern "C" { int g_ab_arm = 0; }
+extern "C" bool Nv2aAbNamed(const char* name) { char v[32] = {}; const DWORD n = GetEnvironmentVariableA("GH_AB", v, sizeof v); return n && n < sizeof v && !strcmp(v, name); }
+extern "C" bool Nv2aHarvestWhole();
+extern "C" void Nv2aAbFrame(double work) {
+    static const bool on = GetEnvironmentVariableA("GH_AB", nullptr, 0) != 0;
+    if (!on) return;
+    static unsigned frame = 0; static std::vector<float> w[2];
+    if (frame % 48 >= 2) w[g_ab_arm].push_back(float(work));
+    if (++frame % 48 == 0) { g_ab_arm ^= 1; g_harvest_pending = true; Nv2aGlTextureBarrier(); }
+    if (frame % 2400) return;
+    char line[2][120];
+    for (int a = 0; a < 2; ++a) {
+        auto& v = w[a]; std::sort(v.begin(), v.end()); double s = 0; for (float x : v) s += x;
+        snprintf(line[a], sizeof line[a], "mean %.3f median %.3f p95 %.3f p99 %.3f", s / v.size(), v[v.size() / 2], v[v.size() * 95 / 100], v[v.size() * 99 / 100]);
+        v.clear();
+    }
+    Log("A/B frames %u: new %s | old %s", frame, line[0], line[1]);
+}
 // Harvests only the pages of one range (cost proportional to its size);
 // pages outside it keep their write-watch bits for a later harvest.
 // Harvests hold the deferred-download lock: a completed download's copy is
@@ -371,7 +451,9 @@ extern "C" uint64_t Nv2aGlHarvestRange(uint32_t physical, uint32_t size) {
     OwnedLockScope owned_lock;
     if (physical >= 0x04000000u || size > 0x04000000u - physical) Stop(233, "renderer range %#x+%#x outside guest memory", physical, size);
     uint32_t first = physical & ~0xFFFu, last = (physical + size + 0xFFFu) & ~0xFFFu;
-    ULONG_PTR count = g_watch_addresses.size(); ULONG granularity = 0;
+    // Ask for no more results than the range has pages: the 32-bit layer prepares
+    // the whole result list on every call, 8 us for the full 16,384 entries.
+    ULONG_PTR count = Nv2aHarvestWhole() ? g_watch_addresses.size() : (last - first) >> 12; ULONG granularity = 0;
     if (GetWriteWatch(WRITE_WATCH_FLAG_RESET, At<void>(0x80000000u + first), last - first, g_watch_addresses.data(), &count, &granularity) != 0 || granularity != 0x1000)
         Stop(232, "GetWriteWatch over guest memory failed (error %lu, granularity %lu)", GetLastError(), granularity);
     if (count) {
@@ -381,8 +463,33 @@ extern "C" uint64_t Nv2aGlHarvestRange(uint32_t physical, uint32_t size) {
     }
     return g_write_generation;
 }
-extern "C" unsigned long long g_harvest_all_calls = 0;
-extern "C" uint64_t Nv2aGlHarvestAll() { ++g_harvest_all_calls; g_harvest_pending = false; return Nv2aGlHarvestRange(0, 0x04000000u); }
+extern "C" unsigned long long g_harvest_all_calls = 0, g_harvest_block_calls = 0;
+// Distillery: a new span used to make its first memory check scan all 64 MiB
+// (about ten scans, 0.7 ms, per crowded frame). Each 1 MiB block is scanned
+// instead when a check first touches it in the span, so every check still
+// follows a harvest of its own pages made after the span began. Blocks nobody
+// reads keep their watch bits, and the title no longer faults on them again.
+// GPU thread only. GH_RC3_HARVEST_ALL=1 restores the full scan.
+extern "C" uint64_t g_texture_fetch_epoch;
+uint64_t g_block_epoch[64] = {};
+extern "C" bool Nv2aHarvestWhole() { static const bool on = LabSwitch("GH_RC3_HARVEST_ALL"), ab = Nv2aAbNamed("harvest"); return on || (ab && g_ab_arm); }
+extern "C" void Nv2aGlHarvestBlocks(uint32_t physical, uint32_t size) {
+    if (!size) return;
+    if (physical >= 0x04000000u || size > 0x04000000u - physical) Stop(233, "renderer range %#x+%#x outside guest memory", physical, size);
+    const uint32_t last = (physical + size - 1) >> 20;
+    for (uint32_t b = physical >> 20; b <= last; ++b) {
+        if (g_block_epoch[b] == g_texture_fetch_epoch) continue;
+        const uint32_t first = b;
+        while (b <= last && g_block_epoch[b] != g_texture_fetch_epoch) g_block_epoch[b++] = g_texture_fetch_epoch;
+        ++g_harvest_block_calls;
+        Nv2aGlHarvestRange(first << 20, (b - first) << 20);
+    }
+}
+extern "C" uint64_t Nv2aGlHarvestAll() {
+    ++g_harvest_all_calls; g_harvest_pending = false;
+    for (uint64_t& e : g_block_epoch) e = g_texture_fetch_epoch;
+    return Nv2aGlHarvestRange(0, 0x04000000u);
+}
 // Stamps every page of a range with a new generation (the renderer is about
 // to own its contents), after harvesting the range's pending CPU writes.
 extern "C" uint64_t Nv2aGlStampRange(uint32_t physical, uint32_t size) {
@@ -393,7 +500,13 @@ extern "C" uint64_t Nv2aGlStampRange(uint32_t physical, uint32_t size) {
     return g_write_generation;
 }
 
-extern "C" uint64_t Nv2aGlCurrentGeneration() { if (g_harvest_pending) Nv2aGlHarvestAllForSpan(); return g_write_generation; }
+// The generation a renderer object matching this range now is current for.
+extern "C" uint64_t Nv2aGlCurrentGeneration(uint32_t physical, uint32_t size) {
+    if (!Nv2aHarvestWhole()) Nv2aGlHarvestBlocks(physical, size);
+    else if (g_harvest_pending) Nv2aGlHarvestAllForSpan();
+    return g_write_generation;
+}
+extern "C" uint64_t Nv2aGlWriteGeneration() { return g_write_generation; }
 // File reads land in guest memory through Windows (ReadFile/NtReadFile), not
 // through guest stores. Mark the destination written explicitly so cached GL
 // textures/vertex mirrors over it refresh, whether or not write watch saw it.
@@ -405,7 +518,8 @@ extern "C" void Nv2aGlMarkGuestWritten(uint32_t va, uint32_t size) {
 extern "C" uint64_t Nv2aGlRangeGeneration(uint32_t physical, uint32_t size) {
     if (!size) return 0;
     if (physical >= 0x04000000u || size > 0x04000000u - physical) Stop(233, "renderer range %#x+%#x outside guest memory", physical, size);
-    if (g_harvest_pending) Nv2aGlHarvestAllForSpan();
+    if (!Nv2aHarvestWhole()) Nv2aGlHarvestBlocks(physical, size);
+    else if (g_harvest_pending) Nv2aGlHarvestAllForSpan();
     uint64_t newest = 0;
     for (uint32_t page = physical >> 12, last = (physical + size - 1) >> 12; page <= last; ++page) newest = std::max(newest, g_page_generation[page]);
     return newest;

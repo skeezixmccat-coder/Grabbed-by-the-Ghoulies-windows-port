@@ -1,17 +1,28 @@
-# Preview limitations
+# Known issues, 1.0.7
 
-This is a player-facing snapshot of known problems in this preview. The B-numbers are the project's internal bug IDs.
+## Not tested
+- AMD and Intel graphics, Windows 10, Windows on ARM, Linux with Wine or Proton, Steam Deck. The effects were checked against the OpenGL standard, but nobody has run them there yet.
+- 5.1 was checked by measuring all six channels, not on a real set of speakers.
 
-- **Performance (B01/B02):** heavy fights and death effects can slow down. At 3×, the final pre-launcher heavy-hallway repeats averaged 36.9 and 39.5fps, with one 10-second window at 34.5fps. Remaining slowdowns are accepted for this early preview; these bugs are still open. Those numbers are not an anisotropic-filtering benchmark.
-- **Experimental 60fps (B06):** a timed challenge matched the 30fps control and steady movement matched near 60fps, but movement-startup distance varied with cadence. Broader timing, physics, audio synchronization and full campaign correctness are not established. Locked 30fps is the default fallback. 120/144fps are unsupported.
-- **Audio (B03):** an electrical buzz was reported near the room before Chapter 1 Scene 10 (Relic Store).
-- **Book menu (B04):** a page can appear black during a page-turn.
-- **Textures (B05):** a sparsely textured scene was reported around a Chapter 2 ship area; it may overlap the long-session texture fix and remains unconfirmed.
-- Some renderer, character-head and sound-balance fixes have not yet been individually confirmed in play. Do not assume that every recorded fix is verified throughout the game.
-- Anisotropic filtering is optional and limited to eligible mipmapped textures. In testing it gave sharper distant floor detail with no noticeable performance penalty in one room; this is not a controlled benchmark or campaign-wide compatibility result.
-- Only the documented USA executable revision is accepted. Full-disc/compressed images and alternate revisions are not supported.
-- Windows accessibility inspection of the live game window stalled presentation in a diagnostic session (the sampled window thread was waiting inside UIAutomationCore). A bounded launch without that inspection completed normally. Screen-reader/accessibility-tool compatibility needs investigation.
-- AMD, Intel graphics, Linux/Proton, Steam Deck and a clean second-PC installation have not been validated.
-- No DLSS, FSR, frame generation or texture replacement is included.
+## Limits
+- Only the USA release works. European, Japanese and changed discs are refused.
+- On ultrawide screens the picture stays 16:9 with bars at the sides.
+- Resolution, frame rate cap, widescreen and language can only be changed in the launcher.
+- Keyboard keys can be changed in the launcher, controller buttons cannot. The game always shows controller buttons.
+- The launcher is in English only. The game itself uses the language you choose.
+- The original ran at 30 frames a second. Timing at higher rates was worked out and tested by hand; if something moves or behaves differently above 30, please report the room and your frame rate.
 
-For crashes, keep the explicit STOP code and report. Never upload game data with a bug report.
+## Graphics
+- Ray-traced shadows do not always agree with the shadows that were painted into the rooms by hand.
+- Moving things receive ray-traced light but do not cast it.
+- Bounced colour (the one without ray tracing) only knows what is on screen, so it can shift a little as the camera turns.
+- While a character fades in or out, its shadow has the original hard edge.
+- HD textures are enlarged by a neural network. Some come out oddly.
+
+## Sound
+- Room echo is played by Windows' own effect with the game's settings. It is close to the console, not identical.
+- 3D headphones adds about 15 milliseconds of delay and sounds wrong on loudspeakers.
+
+## Extras
+- First person was never part of the game. Expect to see too much of whatever is hitting you.
+- In photo mode you can fly out of the room. There is mostly nothing there.

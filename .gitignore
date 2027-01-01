@@ -16,3 +16,11 @@ build/native/helper.lock
 /launcher-settings.json.tmp-*
 /Ghoulies.exe
 /logs/
+/Ghoulies HD Textures.exe
+/hd-models/
+/launcher-art/
+/textures/
+/screenshots/
+/telly-launcher/*.exe
+/telly-launcher/evidence/
+/telly-launcher/launcher-art/

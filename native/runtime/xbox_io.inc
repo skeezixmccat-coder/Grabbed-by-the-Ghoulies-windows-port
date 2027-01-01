@@ -88,12 +88,13 @@ std::string Upper(std::string s) { for (auto& c : s) c = static_cast<char>(toupp
 // ---- XDVDFS ----
 HANDLE g_iso = INVALID_HANDLE_VALUE;
 uint32_t g_root_sector = 0, g_root_size = 0;
+uint64_t g_iso_base = 0;     // byte offset of the game partition inside the image
 uint64_t g_disc_time = 0;   // XDVDFS descriptor FILETIME
 CRITICAL_SECTION g_iso_lock;
 
 void IsoRead(uint64_t offset, void* buffer, uint32_t length) {
     EnterCriticalSection(&g_iso_lock);
-    LARGE_INTEGER at; at.QuadPart = static_cast<LONGLONG>(offset);
+    LARGE_INTEGER at; at.QuadPart = static_cast<LONGLONG>(g_iso_base + offset);
     DWORD got = 0;
     if (!SetFilePointerEx(g_iso, at, nullptr, FILE_BEGIN) || !ReadFile(g_iso, buffer, length, &got, nullptr) || got != length)
         Stop(122, "ISO read failed at %llx (+%u)", offset, length);
@@ -107,9 +108,16 @@ void OpenIso() {
     g_iso = CreateFileW(iso_path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_RANDOM_ACCESS, nullptr);
     if (g_iso == INVALID_HANDLE_VALUE) Stop(123, "cannot open the ISO (error %lu)", GetLastError());
     uint8_t descriptor[2048];
-    IsoRead(32 * 2048, descriptor, sizeof descriptor);
-    if (memcmp(descriptor, "MICROSOFT*XBOX*MEDIA", 20) || memcmp(descriptor + 0x7EC, "MICROSOFT*XBOX*MEDIA", 20))
-        Stop(124, "ISO has no XDVDFS descriptor at sector 32");
+    // A game-partition image starts at 0; a full original Xbox disc dump holds
+    // the same partition after the video partition, at 0x18300000.
+    LARGE_INTEGER image{}; GetFileSizeEx(g_iso, &image); bool found = false;
+    for (uint64_t base : {0ull, 0x18300000ull}) {
+        if (uint64_t(image.QuadPart) < base + 33 * 2048) continue;
+        g_iso_base = base; IsoRead(32 * 2048, descriptor, sizeof descriptor);
+        if (!memcmp(descriptor, "MICROSOFT*XBOX*MEDIA", 20) && !memcmp(descriptor + 0x7EC, "MICROSOFT*XBOX*MEDIA", 20)) { found = true; break; }
+    }
+    if (!found) Stop(124, "ISO has no XDVDFS descriptor (game partition or full Xbox disc)");
+    if (g_iso_base) Log("disc: full-disc image, game partition at %llx", g_iso_base);
     memcpy(&g_root_sector, descriptor + 20, 4); memcpy(&g_root_size, descriptor + 24, 4); memcpy(&g_disc_time, descriptor + 28, 8);
     Log("disc: XDVDFS root sector %u, size %u", g_root_sector, g_root_size);
 }
@@ -226,6 +234,9 @@ void WriteIosb(uint32_t iosb, int32_t status, uint32_t information) {
 }
 
 // ---- Open/create ----
+}   // namespace
+extern "C" void Nv2aEffectFileOpened(const char* path);   // nv2a_gl/shader_scene.inc: its effects are loaded ahead
+namespace {
 int32_t CreateOrOpen(const char* caller, uint32_t* handle_out, uint32_t access, uint32_t object_attributes, uint32_t iosb,
                      LARGE_INTEGER* allocation, uint32_t file_attributes, uint32_t share, uint32_t disposition, uint32_t options) {
     if (!handle_out || !object_attributes) Stop(130, "%s: null handle or attributes", caller);
@@ -270,6 +281,7 @@ int32_t CreateOrOpen(const char* caller, uint32_t* handle_out, uint32_t access, 
         }
         *handle_out = NewHandle(o);
         WriteIosb(iosb, kStatusSuccess, 1);   // FILE_OPENED
+        if (o.kind == XKind::DiscFile) Nv2aEffectFileOpened(r.full.c_str());
         Log("  -> disc %s, handle %08x", o.kind == XKind::DiscFile ? "file" : o.kind == XKind::CdRomDevice ? "device" : "directory", *handle_out);
         return kStatusSuccess;
     }
@@ -332,6 +344,7 @@ int32_t CreateOrOpen(const char* caller, uint32_t* handle_out, uint32_t access, 
     if (tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) { CloseHandle(host); Stop(135, "%s: host object is a reparse point", caller); }
     XObject o; o.kind = (tag.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) ? XKind::HostDirectory : XKind::HostFile;
     o.host = host; o.name = r.full; o.partition = r.partition;
+    if (o.kind == XKind::HostFile && r.partition == 5 && (access & 0x80000000u) && disposition == 1) Nv2aEffectFileOpened(r.full.c_str());   // the title's copy of a disc file
     *handle_out = NewHandle(o);
     Log("  -> host %s, handle %08x", o.kind == XKind::HostFile ? "file" : "directory", *handle_out);
     return st;
@@ -462,7 +475,11 @@ int32_t __stdcall NtSetInformationFile(uint32_t handle, uint32_t iosb, uint32_t 
     XObject* o = Lookup(handle, "NtSetInformationFile");
     if (!PlainInformationClass(info_class)) Stop(147, "NtSetInformationFile class %u not provided (%s)", info_class, o->name.c_str());
     if (o->kind == XKind::HostFile || o->kind == XKind::HostDirectory)
-        return pNtSetInformationFile(o->host, At<void>(iosb), At<void>(info), length, info_class);
+    {
+        const LONG st = pNtSetInformationFile(o->host, At<void>(iosb), At<void>(info), length, info_class);
+        if (info_class == 13) Log("NtSetInformationFile(%s, delete %u): %#lx", o->name.c_str(), length ? *At<uint8_t>(info) : 0u, static_cast<unsigned long>(st));
+        return st;
+    }
     if (o->kind == XKind::DiscFile && info_class == 14 && length >= 8) {
         o->position = *At<uint64_t>(info); WriteIosb(iosb, kStatusSuccess, 0); return kStatusSuccess;
     }
@@ -480,7 +497,7 @@ int32_t __stdcall NtQueryVolumeInformationFile(uint32_t handle, uint32_t iosb, u
     if (info_class == 3 && length >= 24 && (o->kind == XKind::DiscDirectory || o->kind == XKind::DiscFile || o->kind == XKind::CdRomDevice)) {
         // Disc: 2048-byte sectors, one per allocation unit, image size in sectors, nothing free.
         LARGE_INTEGER size{}; GetFileSizeEx(g_iso, &size);
-        int64_t total = size.QuadPart / 2048, available = 0; uint32_t sectors = 1, bytes = 2048;
+        int64_t total = (size.QuadPart - int64_t(g_iso_base)) / 2048, available = 0; uint32_t sectors = 1, bytes = 2048;
         auto* p = At<uint8_t>(info);
         memcpy(p, &total, 8); memcpy(p + 8, &available, 8); memcpy(p + 16, &sectors, 4); memcpy(p + 20, &bytes, 4);
         WriteIosb(iosb, kStatusSuccess, 24);
@@ -618,6 +635,8 @@ int32_t __stdcall NtQueryFullAttributesFile(uint32_t object_attributes, uint32_t
 // Class 1 (FileDirectoryInformation), host directories. Xbox entries:
 // NextEntryOffset, FileIndex, four FILETIMEs, EndOfFile, AllocationSize,
 // FileAttributes, FileNameLength, ANSI FileName. One entry per call.
+// The Xbox file system keeps no "." and ".." entries, Windows lists them first. The
+// title's delete routine took "." for a file of the save and gave up; they are skipped.
 using NtQueryDirectoryFileFn = LONG (NTAPI*)(HANDLE, HANDLE, void*, void*, void*, void*, ULONG, ULONG, BOOLEAN, WUnicodeString*, BOOLEAN);
 NtQueryDirectoryFileFn pNtQueryDirectoryFile;
 int32_t __stdcall NtQueryDirectoryFile(uint32_t handle, uint32_t event, uint32_t apc, uint32_t apc_context, uint32_t iosb,
@@ -634,11 +653,15 @@ int32_t __stdcall NtQueryDirectoryFile(uint32_t handle, uint32_t event, uint32_t
     }
     alignas(8) uint8_t buffer[0x800];
     XIoStatus io{};
-    LONG st = pNtQueryDirectoryFile(o->host, nullptr, nullptr, nullptr, &io, buffer, sizeof buffer, 1, TRUE, pmask, (restart & 0xFF) ? TRUE : FALSE);
-    if (st < 0 || st == static_cast<LONG>(0x80000006)) { WriteIosb(iosb, st, 0); return st; }
-    // Windows FILE_DIRECTORY_INFORMATION: same fixed fields (0x40 bytes), then WCHAR name.
-    uint32_t name_bytes; memcpy(&name_bytes, buffer + 0x3C, 4);
-    std::wstring wname(reinterpret_cast<wchar_t*>(buffer + 0x40), name_bytes / 2);
+    std::wstring wname; BOOLEAN again = (restart & 0xFF) ? TRUE : FALSE;
+    do {
+        LONG st = pNtQueryDirectoryFile(o->host, nullptr, nullptr, nullptr, &io, buffer, sizeof buffer, 1, TRUE, pmask, again);
+        if (st < 0 || st == static_cast<LONG>(0x80000006)) { WriteIosb(iosb, st, 0); return st; }
+        // Windows FILE_DIRECTORY_INFORMATION: same fixed fields (0x40 bytes), then WCHAR name.
+        uint32_t name_bytes; memcpy(&name_bytes, buffer + 0x3C, 4);
+        wname.assign(reinterpret_cast<wchar_t*>(buffer + 0x40), name_bytes / 2);
+        again = FALSE;
+    } while (wname == L"." || wname == L"..");
     std::string name(wname.size(), '?');
     for (size_t i = 0; i < wname.size(); ++i) name[i] = wname[i] < 0x80 ? static_cast<char>(wname[i]) : '?';
     uint32_t need = 0x40 + static_cast<uint32_t>(name.size());

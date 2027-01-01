@@ -1,3 +1,4 @@
+uint32_t VideoFlags();   // ghoulies_runtime.cpp (XC_VIDEO user flags)
 // NV2A GPU register window (included by ghoulies_runtime.cpp).
 //
 // The original Direct3D library programs the GPU through MMIO at
@@ -65,11 +66,50 @@ const char* Nv2aBlock(uint32_t o) {
     return "?";
 }
 
+// Distillery: any whole-number high rate is described once, here. RC3 matched
+// each rate by string and truncated its period (41,666 instead of 41,666.67
+// units at 240 Hz). 30 and 60 keep NTSC 59.94 Hz fields; everything else runs
+// one field per frame. Lab-only rates additionally need GH_RATE_LAB=1.
+uint32_t TargetFrameRate() {   // 0 = the NTSC-field modes, 30 and 60
+    static const uint32_t rate = []() -> uint32_t {
+        wchar_t text[8] = {};
+        DWORD n = GetEnvironmentVariableW(L"GH_FRAME_RATE", text, _countof(text));
+        if (!n) return 0;
+        wchar_t* end = nullptr;
+        unsigned long v = n < _countof(text) ? wcstoul(text, &end, 10) : 0;
+        if (!v || !end || *end) Stop(301, "GH_FRAME_RATE is not a whole number");
+        for (unsigned long listed : {30ul, 50ul, 60ul, 90ul, 100ul, 120ul, 144ul, 165ul, 240ul})
+            if (v == listed) return v == 30 || v == 60 ? 0 : uint32_t(v);
+        if (v >= 120 && v <= 1000 && GetEnvironmentVariableW(L"GH_RATE_LAB", nullptr, 0)) return uint32_t(v);
+        Stop(301, "GH_FRAME_RATE %lu is not a supported mode", v);
+    }();
+    return rate;
+}
+bool LabSwitch(const char* name) { char v[2] = {}; return GetEnvironmentVariableA(name, v, sizeof v) == 1 && v[0] == '1'; }
+// A frame can only appear on a field. With one field per frame, a frame that
+// needed 4.3 ms at 240 waited for the next field and took 8.3, so any scene just
+// past its budget fell straight to half rate. Four fields per target frame let
+// it appear a quarter late instead; the renderer still waits for the fourth
+// field (Nv2aFlipFieldWait), so the target stays the limit. The title counts
+// elapsed fields and divides by this rate, so game time is unchanged.
+// GH_RC3_WHOLE_FIELDS=1 restores one field per frame.
+uint32_t FieldsPerFrame() {
+    static const uint32_t n = TargetFrameRate() > 50 && !LabSwitch("GH_RC3_WHOLE_FIELDS") ? 4 : 1;
+    return n;
+}
+uint32_t HighFieldRate() { return TargetFrameRate() * FieldsPerFrame(); }   // 0 = NTSC fields
+// Time of the n-th field after an origin, without accumulating rounding.
+ULONGLONG FieldOffset100ns(ULONGLONG n) {
+    const uint32_t rate = HighFieldRate();
+    return rate ? n * 10000000ull / rate : 0;
+}
+
 // T008 E1 doubles the diagnostic field rate. Raster, field-pin and AV parity
 // use this same period; unset preserves the exact original integer period.
 ULONGLONG Nv2aFieldPeriod100ns() {
     static const ULONGLONG period = []() -> ULONGLONG {
         wchar_t value[32] = {};
+        if (HighFieldRate()) return 10000000ull / HighFieldRate();
         DWORD n = GetEnvironmentVariableW(L"GH_VBLANK_HZ", value, _countof(value));
         if (!n) return 10000000ull * 1001 / 60000;
         if (n >= _countof(value) || wcscmp(value, L"119.88")) Stop(301, "GH_VBLANK_HZ must be 119.88 or unset");
@@ -102,11 +142,24 @@ bool Nv2aIrqAsserted() {
     return a;
 }
 std::atomic<unsigned long long> g_vblanks{0};
+extern "C" { CONDITION_VARIABLE g_field_edge = CONDITION_VARIABLE_INIT; }
 void Nv2aVblank() {
     g_vblanks.fetch_add(1, std::memory_order_relaxed);
     EnterCriticalSection(&g_nv2a_lock);
     g_nv2a.pcrtc_intr |= 1;   // PCRTC_INTR_0_VBLANK
     LeaveCriticalSection(&g_nv2a_lock);
+    if (FieldsPerFrame() > 1) WakeAllConditionVariable(&g_field_edge);
+}
+// Renderer side of the frame limit: true while the last frame is younger than
+// one target frame. A frame up to one
+// frame late keeps the beat (the next may come early); later ones restart it.
+extern "C" bool Nv2aFlipTooEarly() {
+    static uint32_t due = 0;
+    if (FieldsPerFrame() < 2) return false;
+    const uint32_t now = uint32_t(g_vblanks.load(std::memory_order_relaxed));
+    if (int32_t(due - now) > 0 && due - now <= FieldsPerFrame()) return true;
+    due = (now - due < FieldsPerFrame() ? due : now) + FieldsPerFrame();
+    return false;
 }
 
 // PRAMIN (0x700000-0x7FFFFF): GPU instance memory (RAMHT, RAMFC, objects).
@@ -267,6 +320,18 @@ void DeviceWrite(uint32_t address, uint32_t value, uint32_t size, uint32_t eip) 
 }
 
 // Returns true if the access was emulated.
+// Diagnostics: trapped MMIO accesses by guest EIP and register (logged with the CPU line).
+std::unordered_map<uint64_t, uint64_t> g_mmio_sites;
+void LogMmioSites() {
+    std::vector<std::pair<uint64_t, uint64_t>> v;
+    EnterCriticalSection(&g_nv2a_lock); v.assign(g_mmio_sites.begin(), g_mmio_sites.end()); g_mmio_sites.clear(); LeaveCriticalSection(&g_nv2a_lock);
+    std::sort(v.begin(), v.end(), [](auto& a, auto& b) { return a.second > b.second; });
+    uint64_t total = 0; for (auto& kv : v) total += kv.second;
+    char line[900]; int n = 0; line[0] = 0;
+    for (size_t i = 0; i < v.size() && i < 16 && n < 840; ++i)
+        n += snprintf(line + n, sizeof line - n, " %06x>%06x:%llu", uint32_t(v[i].first >> 32), uint32_t(v[i].first), v[i].second);
+    Log("mmio: %llu trapped accesses; by EIP>register:%s", total, line);
+}
 bool EmulateMmio(CONTEXT* c, uint32_t fault_address) {
     uint8_t* ip = At<uint8_t>(c->Eip);
     uint32_t len = 0; bool op16 = false;
@@ -286,6 +351,7 @@ bool EmulateMmio(CONTEXT* c, uint32_t fault_address) {
     };
     EnterCriticalSection(&g_nv2a_lock);
     ++g_nv2a.mmio_accesses;
+    ++g_mmio_sites[(uint64_t(c->Eip) << 32) | (fault_address - kNv2aBase)];
     bool done = true;
     if (!two_byte && (op == 0xA1 || op == 0xA0)) {                  // mov eax/al, [moffs]
         uint32_t s = op == 0xA0 ? 1 : wsize; SetReg(c, 0, s, DeviceRead(fault_address, s, c->Eip)); len += 4;
@@ -436,7 +502,7 @@ void __stdcall AvSendTVEncoderOption(uint32_t base, uint32_t option, uint32_t pa
     switch (option) {
     case 6:   // AV_QUERY_AV_CAPABILITIES: AV pack (HDTV, from HalBootSMCVideoMode 1) | factory standard/refresh | user video flags
         if (!result) Stop(220, "AvSendTVEncoderOption(6): null result");
-        *result = 0x4u | (0x00400100u & 0x00C00F00u) | (0x00010000u & ~0xFFFu);
+        *result = 0x4u | (0x00400100u & 0x00C00F00u) | (VideoFlags() & ~0xFFFu);
         Log("AvSendTVEncoderOption(AV_QUERY_AV_CAPABILITIES) -> %#x", *result);
         return;
     case 15: {  // AV_OPTION_GUESS_FIELD: parity of the current NTSC field (the vblank field counter)

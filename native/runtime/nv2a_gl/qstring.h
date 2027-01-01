@@ -4,12 +4,26 @@
 
 #include <cstdarg>
 #include <string>
+#include <memory>
+#include <vector>
 
 typedef std::string QString;
 
+// Native port: the generators never freed their strings (some are shared, so freeing
+// them one by one is unsafe). Everything made while a QStringScope is alive is freed
+// when it ends; copy a result out before that. Without a scope nothing changes.
+inline thread_local std::vector<std::unique_ptr<std::string>>* g_qstring_scope = nullptr;
+struct QStringScope {
+	std::vector<std::unique_ptr<std::string>> made, *outer = g_qstring_scope;
+	QStringScope() { g_qstring_scope = &made; }
+	~QStringScope() { g_qstring_scope = outer; }
+	QStringScope(const QStringScope&) = delete;
+};
+inline std::string* qstring_keep(std::string* s) { if (g_qstring_scope) g_qstring_scope->emplace_back(s); return s; }
+
 static QString* qstring_from_fmt(std::string fmt, ...) {
 	int size = ((int)fmt.size()) * 2 + 50;   // Use a rubric appropriate for your code
-	std::string *str = new std::string("");
+	std::string *str = qstring_keep(new std::string(""));
 	va_list ap;
 	while (1) {     // Maximum two passes on a POSIX system...
 		str->resize(size);
@@ -28,8 +42,8 @@ static QString* qstring_from_fmt(std::string fmt, ...) {
 	return str;
 }
 
-#define qstring_new() new std::string("")
-#define qstring_from_str(str) new std::string(str)
+#define qstring_new() qstring_keep(new std::string(""))
+#define qstring_from_str(str) qstring_keep(new std::string(str))
 #define qstring_append_chr(qs, c) qs->append(c)
 #define qstring_append(gs1, s2) gs1->append(s2)
 #define qstring_get_str(gs) gs->c_str() //FIXME: Needs to be free'd later!

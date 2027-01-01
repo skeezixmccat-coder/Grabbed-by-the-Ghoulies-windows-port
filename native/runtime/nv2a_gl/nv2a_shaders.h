@@ -1,4 +1,4 @@
-// Modified for the Ghoulies native Windows preview, 2026-10-14 through 2026-10-19.
+// Modified for the Ghoulies native Windows port, 2026-10-14 through 2026-12-30.
 // Port integration, validation and rendering changes: see docs/PORT-PROVENANCE.md.
 /*
  * QEMU Geforce NV2A shader generator
@@ -86,12 +86,15 @@ typedef struct ShaderState {
 // Shared by binding aliases of one GL program (different primitive modes).
 // Each slot has a single declared type/size and is compared bit-for-bit.
 struct Nv2aUniformCache {
-    struct Slot { unsigned bytes; uint32_t data[16]; } slots[82];
+    struct Slot { unsigned bytes; uint32_t data[16]; } slots[83];
     // Actual GL program storage, shared by primitive-mode aliases.
     uint32_t vertex[NV2A_VERTEXSHADER_CONSTANTS][4];
     bool vertex_valid[NV2A_VERTEXSHADER_CONSTANTS];
+    mutable unsigned long long uses;   // draws so far (long-call log)
 };
+bool Nv2aConstantRing();   // vertex constants from a mapped ring (experiment, GH_CONSTANT_RING=1)
 typedef struct ShaderBinding {
+    bool vsh_block;   // c[] is a uniform block, not a uniform array
     Nv2aUniformCache* uniform_cache;
     GLuint gl_program;
     GLenum gl_primitive_mode;
@@ -104,6 +107,7 @@ typedef struct ShaderBinding {
     GLint bump_offset_loc[NV2A_MAX_TEXTURES];
     GLint tex_scale_loc[NV2A_MAX_TEXTURES]; // native port: rect (linear) texel-coordinate scale
 
+    GLint soft_light_loc; // native port: soft shadows (soft_shadows.inc)
     GLint surface_size_loc;
     GLint clip_range_loc;
     GLint line_width_loc; // native port: wide-line expansion width (pixels)
@@ -123,6 +127,7 @@ typedef struct ShaderBinding {
     GLint light_local_attenuation_loc[NV2A_MAX_LIGHTS];
 
     GLint clip_region_loc[8];
+    uint32_t ahead; // native port: loaded ahead and never drawn yet (shader_scene.inc), index + 1
 } ShaderBinding;
 
 ShaderBinding* generate_shaders(const ShaderState state);

@@ -24,7 +24,7 @@
  * You should have received a copy of the GNU Lesser General Public
  * License along with this library; if not, see <http://www.gnu.org/licenses/>.
  */
-// Modified for the Ghoulies native Windows preview, 2026-10-14 through 2026-10-19.
+// Modified for the Ghoulies native Windows port, 2026-10-14 through 2026-12-30.
 // Port integration, validation and rendering changes: see docs/PORT-PROVENANCE.md.
 #include "compat.h"
 /*
@@ -56,6 +56,8 @@
 #include "nv2a_debug.h"
 #include "nv2a_shaders_common.h"
 #include "nv2a_shaders.h"
+#include "ray_config.hpp"
+#include "ray_material.inc"
 extern "C" unsigned Nv2aGlRenderScale();
 
 #ifndef glue
@@ -671,9 +673,12 @@ static QString *generate_vertex_shader(const ShaderState state,
 "\n"
 "uniform vec2 clipRange;\n"
 "uniform vec2 surfaceSize;\n"
-"\n"
-/* All constants in 1 array declaration */
-"uniform vec4 c[" stringify(NV2A_VERTEXSHADER_CONSTANTS) "];\n"
+"\n");
+    /* All constants in 1 array declaration */
+    qstring_append(header, Nv2aConstantRing()
+        ? "layout(std140) uniform VshConstants { vec4 c[" stringify(NV2A_VERTEXSHADER_CONSTANTS) "]; };\n"
+        : "uniform vec4 c[" stringify(NV2A_VERTEXSHADER_CONSTANTS) "];\n");
+    qstring_append(header,
 "\n"
 "uniform vec4 fogColor;\n"
 "uniform float fogParam[2];\n"
@@ -845,6 +850,30 @@ STRUCT_VERTEX_DATA);
 
 }
 
+// Tests only (GH_TEST_SALT=1): a comment no driver cache has seen, so a build costs what it costs a new player.
+// Rooms are drawn in several passes that compare depth, each with its own program. The
+// standard promises equal positions only to programs that ask for it. NVIDIA gives them
+// anyway, and asking there doubles the first start (20 to 46 s), so only other makes are
+// asked. Not part of the effect's stored text. GH_INVARIANT=1 or 0 forces it, for tests.
+static bool AskInvariant() {
+    static const bool ask = [] {
+        if (const char* v = getenv("GH_INVARIANT")) return *v == '1';
+        const char* vendor = (const char*)glGetString(GL_VENDOR); return !vendor || !strstr(vendor, "NVIDIA");
+    }();
+    return ask;
+}
+static const char kVersionLine[] = "#version 330\n";
+static void EffectSourceText(GLuint shader, GLenum type, const char* code, const char* tail) {
+    if (type != GL_FRAGMENT_SHADER && AskInvariant() && !strncmp(code, kVersionLine, sizeof kVersionLine - 1)) {
+        const char* parts[4] = {kVersionLine, "invariant gl_Position;\n", code + sizeof kVersionLine - 1, tail};
+        glShaderSource(shader, 4, parts, nullptr);
+    } else { const char* parts[2] = {code, tail}; glShaderSource(shader, 2, parts, nullptr); }
+}
+static const char* Nv2aTestSalt() {
+    static const std::string salt = getenv("GH_TEST_SALT") ? "\n// " + std::to_string(GetTickCount64()) + "\n" : std::string();
+    return salt.c_str();
+}
+
 /*static*/ GLuint create_gl_shader(GLenum gl_shader_type,
                                const char *code,
                                const char *name)
@@ -856,7 +885,7 @@ STRUCT_VERTEX_DATA);
     NV2A_DPRINTF("compile new %s, code:\n%s\n", name, code);
 
     GLuint shader = glCreateShader(gl_shader_type);
-    glShaderSource(shader, 1, &code, NULL);
+    EffectSourceText(shader, gl_shader_type, code, Nv2aTestSalt());
     glCompileShader(shader);
 
     /* Check it compiled */
@@ -881,8 +910,10 @@ STRUCT_VERTEX_DATA);
 }
 
 extern "C" void Nv2aGlDumpShader(const char* kind, const char* code);
+ShaderBinding* finish_shader_binding(GLuint program, GLenum gl_primitive_mode, bool validate);
 ShaderBinding* generate_shaders(const ShaderState state)
 {
+    QStringScope strings;
     int i, j;
     char tmp[64];
 
@@ -917,9 +948,14 @@ ShaderBinding* generate_shaders(const ShaderState state)
     /* create the vertex shader */
 
     QString *vertex_shader_code = generate_vertex_shader(state, vtx_prefix);
-    GLuint vertex_shader = create_gl_shader(GL_VERTEX_SHADER,
-                                            qstring_get_str(vertex_shader_code),
-                                            "vertex shader");
+    QString *fragment_shader_code = psh_translate(state.psh);
+    const char *vertex_source = qstring_get_str(vertex_shader_code);
+    std::string painted;
+    if (vtx_prefix == 'g' && gh_rt::enabled()) {
+        painted=gh_rt::withMaterial(vertex_source,qstring_get_str(fragment_shader_code));
+        vertex_source=painted.c_str();
+    }
+    GLuint vertex_shader = create_gl_shader(GL_VERTEX_SHADER,vertex_source,"vertex shader");
     { char kind[32]; snprintf(kind, sizeof kind, "vert program %u", program); Nv2aGlDumpShader(kind, qstring_get_str(vertex_shader_code)); }
     glAttachShader(program, vertex_shader);
     qobject_unref(vertex_shader_code);
@@ -934,8 +970,6 @@ ShaderBinding* generate_shaders(const ShaderState state)
 
     /* generate a fragment shader from register combiners */
 
-    QString *fragment_shader_code = psh_translate(state.psh);
-
     const char *fragment_shader_code_str = qstring_get_str(fragment_shader_code);
     { char kind[32]; snprintf(kind, sizeof kind, "frag program %u", program); Nv2aGlDumpShader(kind, fragment_shader_code_str); }
 
@@ -948,6 +982,8 @@ ShaderBinding* generate_shaders(const ShaderState state)
 
 
     /* link the program */
+    glProgramParameteri(program, GL_PROGRAM_BINARY_RETRIEVABLE_HINT, GL_TRUE);   // native port: persistent cache
+    if (vtx_prefix == 'g' && gh_rt::enabled()) gh_rt::feedbackLayout(program);
     glLinkProgram(program);
     GLint linked = 0;
     glGetProgramiv(program, GL_LINK_STATUS, &linked);
@@ -957,7 +993,15 @@ ShaderBinding* generate_shaders(const ShaderState state)
         fprintf(stderr, "nv2a: shader linking failed: %s\n", log);
         abort();
     }
+    return finish_shader_binding(program, gl_primitive_mode, true);
+}
 
+// Uniform/sampler setup shared by freshly linked and cache-loaded programs.
+ShaderBinding* finish_shader_binding(GLuint program, GLenum gl_primitive_mode, bool validate)
+{
+    if (const GLint at = glGetUniformLocation(program, "ghPointScale"); at >= 0) { glUseProgram(program); glUniform1f(at, float(Nv2aGlRenderScale())); }
+    int i, j;
+    char tmp[64];
     glUseProgram(program);
 
     /* set texture samplers */
@@ -971,6 +1015,7 @@ ShaderBinding* generate_shaders(const ShaderState state)
     }
 
     /* validate the program */
+    if (validate) {
     glValidateProgram(program);
     GLint valid = 0;
     glGetProgramiv(program, GL_VALIDATE_STATUS, &valid);
@@ -980,9 +1025,11 @@ ShaderBinding* generate_shaders(const ShaderState state)
         fprintf(stderr, "nv2a: shader validation failed: %s\n", log);
         abort();
     }
+    }
 
     ShaderBinding* ret = (ShaderBinding*)malloc(sizeof(ShaderBinding));
     ret->uniform_cache = new Nv2aUniformCache{};
+    ret->ahead = 0;
     ret->gl_program = program;
 
     ret->gl_primitive_mode = gl_primitive_mode;
@@ -995,6 +1042,7 @@ ShaderBinding* generate_shaders(const ShaderState state)
         }
     }
     ret->alpha_ref_loc = glGetUniformLocation(program, "alphaRef");
+    ret->soft_light_loc = glGetUniformLocation(program, "softLight");
     for (i = 0; i < NV2A_MAX_TEXTURES; i++) { snprintf(tmp, sizeof(tmp), "texScale%d", i); ret->tex_scale_loc[i] = glGetUniformLocation(program, tmp); }
     for (i = 1; i < NV2A_MAX_TEXTURES; i++) {
         snprintf(tmp, sizeof(tmp), "bumpMat%d", i);
@@ -1006,6 +1054,9 @@ ShaderBinding* generate_shaders(const ShaderState state)
     }
 
     /* lookup vertex shader uniforms */
+    const GLuint block = glGetUniformBlockIndex(program, "VshConstants");
+    ret->vsh_block = block != GL_INVALID_INDEX;
+    if (ret->vsh_block) glUniformBlockBinding(program, block, 1);
     for(i = 0; i < NV2A_VERTEXSHADER_CONSTANTS; i++) {
         snprintf(tmp, sizeof(tmp), "c[%d]", i);
         ret->vsh_constant_loc[i] = glGetUniformLocation(program, tmp);
@@ -1054,26 +1105,118 @@ ShaderBinding* generate_shaders(const ShaderState state)
 // in bytes the generator ignores produced identical sources and paid a full
 // compile each (bursts of compiles during e.g. ghoulie death effects). The
 // sources are generated first (cheap); identical text reuses the program.
+#include <algorithm>
+#include <atomic>
 #include <string>
+#include <thread>
 #include <unordered_map>
+#include <vector>
+#include <share.h>
 extern "C" void Nv2aGlLog(const char* fmt, ...);
 unsigned long long g_shader_dedup_hits = 0;
+
+// Native port: persistent program cache. A linked program's driver binary is
+// saved under <runtime folder>\shader-cache, keyed by a 128-bit hash of the
+// complete generated GLSL (geometry, vertex, fragment) plus the GL vendor,
+// renderer and version strings, so a driver update simply misses. A cache
+// hit skips the 15-80 ms compile/link that otherwise hitches the first
+// appearance of an effect each session. GH_NO_SHADER_CACHE=1 disables it.
+// A binary the driver rejects is ignored and recompiled.
+unsigned long long g_shader_cache_hits = 0, g_shader_cache_stores = 0, g_shader_cache_rejects = 0;
+static const wchar_t* ShaderCacheDir() {
+    static wchar_t dir[MAX_PATH] = {}; static int state = 0;
+    if (!state) {
+        state = 2;
+        if (getenv("GH_NO_SHADER_CACHE")) return nullptr;
+        HMODULE m = nullptr;
+        if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCWSTR)&ShaderCacheDir, &m)) return nullptr;
+        DWORD n = GetModuleFileNameW(m, dir, MAX_PATH - 20);
+        if (!n || n >= MAX_PATH - 20) return nullptr;
+        wchar_t* slash = wcsrchr(dir, L'\\'); if (!slash) return nullptr;
+        wcscpy_s(slash + 1, MAX_PATH - (slash + 1 - dir), L"shader-cache");
+        CreateDirectoryW(dir, nullptr);
+        state = 1;
+    }
+    return state == 1 ? dir : nullptr;
+}
+static std::string RecipeScale(const std::string& t, const std::string& scale);
+static void ShaderCacheName(const std::string& key, wchar_t* out, size_t cap) {
+    static std::string driver;
+    if (driver.empty()) {
+        const char* parts[3] = {(const char*)glGetString(GL_VENDOR), (const char*)glGetString(GL_RENDERER), (const char*)glGetString(GL_VERSION)};
+        for (const char* p : parts) { driver += p ? p : "?"; driver += '\x02'; }
+    }
+    uint64_t a = 1469598103934665603ull, b = 0x84222325cbf29ce4ull;
+    auto mix = [&](const std::string& t) { for (unsigned char c : t) { a = (a ^ c) * 1099511628211ull; b = (b ^ c) * 0x100000001b3ull + 0x9e3779b97f4a7c15ull; } };
+    mix(driver); if (gh_rt::enabled()) mix("gh-rt:paint:3");
+    mix("scale:1"); mix(RecipeScale(key, "@"));   // the render scale is a setting of the built program, so one copy serves every resolution
+    swprintf(out, cap, L"%s\\%016llx%016llx.bin", ShaderCacheDir(), (unsigned long long)a, (unsigned long long)b);
+}
+static long long g_binary_ticks[3];   // the last load: hand over, wait for the driver, look up names
+static ShaderBinding* ShaderFromBinary(const char* file, size_t size, GLenum prim);   // the contents of a cache file
+static ShaderBinding* ShaderCacheLoad(const std::string& key, GLenum prim) {
+    if (!ShaderCacheDir()) return nullptr;
+    wchar_t name[MAX_PATH + 64]; ShaderCacheName(key, name, _countof(name));
+    FILE* f = nullptr; if (_wfopen_s(&f, name, L"rb") || !f) return nullptr;
+    std::vector<char> all; fseek(f, 0, SEEK_END); const long n = ftell(f); fseek(f, 0, SEEK_SET);
+    if (n > 12 && n < (64 << 20)) { all.resize(size_t(n)); if (fread(all.data(), 1, all.size(), f) != all.size()) all.clear(); }
+    fclose(f);
+    return ShaderFromBinary(all.data(), all.size(), prim);
+}
+static ShaderBinding* ShaderFromBinary(const char* file, size_t size, GLenum prim) {
+    uint32_t header[3] = {}; if (size <= 12) return nullptr;
+    memcpy(header, file, 12); if (header[0] != 0x31485347u /* GSH1 */ || header[2] != size - 12) return nullptr;
+    LARGE_INTEGER s0, s1, s2, s3; QueryPerformanceCounter(&s0);
+    GLuint program = glCreateProgram();
+    for (int i = 0; i < NV2A_VERTEXSHADER_ATTRIBUTES; i++) { char tmp[16]; snprintf(tmp, sizeof tmp, "v%d", i); glBindAttribLocation(program, i, tmp); }
+    glProgramBinary(program, (GLenum)header[1], file + 12, (GLsizei)(size - 12));
+    QueryPerformanceCounter(&s1); GLint linked = 0; glGetProgramiv(program, GL_LINK_STATUS, &linked); QueryPerformanceCounter(&s2);
+    if (!linked) { glDeleteProgram(program); while (glGetError() != GL_NO_ERROR) {} ++g_shader_cache_rejects; return nullptr; }
+    ++g_shader_cache_hits;
+    if (g_shader_cache_hits % 100 == 1) Nv2aGlLog("shader cache: %llu programs loaded, %llu stored, %llu rejected", g_shader_cache_hits, g_shader_cache_stores, g_shader_cache_rejects);
+    ShaderBinding* const done = finish_shader_binding(program, prim, false); QueryPerformanceCounter(&s3);
+    g_binary_ticks[0] = s1.QuadPart - s0.QuadPart; g_binary_ticks[1] = s2.QuadPart - s1.QuadPart; g_binary_ticks[2] = s3.QuadPart - s2.QuadPart;
+    return done;
+}
+static void ShaderCacheStore(const std::string& key, GLuint program) {
+    if (!ShaderCacheDir()) return;
+    GLint length = 0; glGetProgramiv(program, GL_PROGRAM_BINARY_LENGTH, &length);
+    if (length <= 0) return;
+    std::vector<char> data(length); GLenum format = 0; GLsizei got = 0;
+    glGetProgramBinary(program, length, &got, &format, data.data());
+    if (got <= 0 || glGetError() != GL_NO_ERROR) return;
+    wchar_t name[MAX_PATH + 64]; ShaderCacheName(key, name, _countof(name));
+    wchar_t tmp[MAX_PATH + 80]; swprintf(tmp, _countof(tmp), L"%s.%lu.tmp", name, GetCurrentThreadId());
+    FILE* f = nullptr; if (_wfopen_s(&f, tmp, L"wb") || !f) return;
+    uint32_t header[3] = {0x31485347u, (uint32_t)format, (uint32_t)got};
+    bool ok = fwrite(header, 4, 3, f) == 3 && fwrite(data.data(), 1, got, f) == (size_t)got;
+    ok = fclose(f) == 0 && ok;
+    if (ok && MoveFileExW(tmp, name, MOVEFILE_REPLACE_EXISTING)) ++g_shader_cache_stores; else DeleteFileW(tmp);
+}
+static std::unordered_map<std::string, std::vector<ShaderBinding*>> g_shaders_by_source;
+#include "shader_prepare.inc"
 ShaderBinding* generate_shaders_dedup(const ShaderState& state, bool* compiled)
 {
+    Nv2aProf prof_scope(24);
+    {   // tests only (GH_STATE_LOG=file): the settings behind every effect, for lab/tools/states.py
+        static FILE* log = [] { const char* n = getenv("GH_STATE_LOG"); return n ? _fsopen(n, "wb", _SH_DENYWR) : nullptr; }();
+        if (log) { fwrite(&state, 1, sizeof state, log); fflush(log); }
+    }
     GLenum prim = 0;
+    std::string key;   // the GL primitive mode is not part of the program
+    { QStringScope strings;
     QString* g = generate_geometry_shader(state.polygon_front_mode, state.polygon_back_mode, state.primitive_mode, &prim, state.wide_lines);
     QString* v = generate_vertex_shader(state, g ? 'v' : 'g');
     QString* f = psh_translate(state.psh);
-    std::string key;   // the GL primitive mode is not part of the program
     key.reserve(65536);
     if (g) key += qstring_get_str(g);
     key += '\x01'; key += qstring_get_str(v); key += '\x01'; key += qstring_get_str(f);
     if (g) qobject_unref(g);
-    qobject_unref(v); qobject_unref(f);
-    static std::unordered_map<std::string, std::vector<ShaderBinding*>> by_source;
+    qobject_unref(v); qobject_unref(f); }
+    auto& by_source = g_shaders_by_source;
     auto it = by_source.find(key);
     if (it != by_source.end()) {
-        *compiled = false; ++g_shader_dedup_hits;
+        *compiled = false; ++g_shader_dedup_hits; SceneMarkUsed(it->second.front());
         for (ShaderBinding* b : it->second) if (b->gl_primitive_mode == prim) return b;
         // Same program, other primitive mode: share the GL program and uniform locations.
         ShaderBinding* clone = (ShaderBinding*)malloc(sizeof(ShaderBinding));
@@ -1083,10 +1226,24 @@ ShaderBinding* generate_shaders_dedup(const ShaderState& state, bool* compiled)
         return clone;
     }
     LARGE_INTEGER t0, t1, fq; QueryPerformanceCounter(&t0);
-    ShaderBinding* binding = generate_shaders(state);
+    RecipeRemember(key);
+    ShaderBinding* binding = ShaderCacheLoad(key, prim);
+    if (g_scene_on) if (const auto d = g_disc_by_hash.find(RecipeHash(RecipeScale(key, "@"))); d != g_disc_by_hash.end()) SceneLate(d->second, binding != nullptr, t0.QuadPart);
+    if (binding) {
+        by_source[std::move(key)].push_back(binding);
+        *compiled = true;
+        return binding;
+    }
+    LARGE_INTEGER t2; static const bool plain_build = getenv("GH_PLAIN_BUILD") != nullptr;
+    // Both halves compile at once and are only waited for at the link; the older way waits after each.
+    GLuint quick = plain_build ? 0 : RecipeStart(key); GLint linked = 0;
+    if (quick) { glGetProgramiv(quick, GL_LINK_STATUS, &linked); if (!linked) { glDeleteProgram(quick); while (glGetError() != GL_NO_ERROR) {} } }
+    binding = linked ? finish_shader_binding(quick, prim, false) : generate_shaders(state);
+    QueryPerformanceCounter(&t2);
+    if (linked) ShaderCacheStore(key, binding->gl_program);   // the slow path writes the scale into the text
     QueryPerformanceCounter(&t1); QueryPerformanceFrequency(&fq);
     { static double total_ms = 0; static unsigned n = 0; double ms = 1000.0 * (t1.QuadPart - t0.QuadPart) / fq.QuadPart; total_ms += ms; ++n;
-      if (ms > 8.0 || n % 50 == 0) Nv2aGlLog("shader compile %u: %.1f ms (total %.0f ms)", n, ms, total_ms); }
+      if (ms > 8.0 || n % 50 == 0) Nv2aGlLog("shader compile %u: %.1f ms (total %.0f ms, saving %.1f ms)", n, ms, total_ms, 1000.0 * (t1.QuadPart - t2.QuadPart) / fq.QuadPart); }
     by_source[std::move(key)].push_back(binding);
     *compiled = true;
     return binding;

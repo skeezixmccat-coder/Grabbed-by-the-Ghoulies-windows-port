@@ -1,4 +1,4 @@
-// Modified for the Ghoulies native Windows preview, 2026-10-14 through 2026-10-19.
+// Modified for the Ghoulies native Windows port, 2026-10-14 through 2026-12-30.
 // Port integration, validation and rendering changes: see docs/PORT-PROVENANCE.md.
 #include <set>
 #include <emmintrin.h>
@@ -48,20 +48,31 @@ extern "C" void Nv2aGlDumpTexture(uint32_t phys, unsigned w, unsigned h, unsigne
 extern "C" uint64_t Nv2aGlHarvestRange(uint32_t physical, uint32_t size);
 extern "C" uint64_t Nv2aGlHarvestAll();
 extern "C" uint64_t Nv2aGlStampRange(uint32_t physical, uint32_t size);
-extern "C" uint64_t Nv2aGlCurrentGeneration();
+extern "C" uint64_t Nv2aGlCurrentGeneration(uint32_t physical, uint32_t size);
+extern "C" uint64_t Nv2aGlWriteGeneration();
+extern "C" void Nv2aGlHarvestBlocks(uint32_t physical, uint32_t size);
+extern "C" bool Nv2aHarvestWhole();
 // Guest writes are harvested once at the start of each draw and clear (the
 // title writes vertex/texture/surface data before it kicks the commands that
 // use it); checks in between read the harvested page generations.
 extern "C" uint64_t Nv2aGlRangeGeneration(uint32_t physical, uint32_t size);
 #include <unordered_map>
 #include "texture_units.inc"
+#include "../pacing_trace.hpp"
+#include "../rate_probe.hpp"
+#include "../direct_present_bridge.hpp"
+#include "../perf_panel.hpp"
+extern "C" bool Nv2aFlipTooEarly();
+extern "C" CONDITION_VARIABLE g_field_edge;
+static bool g_fixed_gl_state_valid = false, g_scissor_viewport_valid = false;
 #include "resolution.inc"
 // A pusher span ends at a newly published PUT or any guest-visible
 // synchronising method. Between those boundaries the guest cannot legally
 // recycle bytes consumed by the queued draws. Cache range harvests only
 // within that span; calls outside a held pusher batch always harvest.
 static bool g_pgraph_batch_held = false;
-static uint64_t g_texture_fetch_epoch = 1;
+extern "C" uint64_t g_texture_fetch_epoch;
+uint64_t g_texture_fetch_epoch = 1;
 static std::unordered_map<uint64_t, uint64_t> g_texture_harvests;
 extern "C" void Nv2aGlTextureBarrier() { ++g_texture_fetch_epoch; }
 // Within a held span, the first texture fetch harvests all of guest memory
@@ -75,6 +86,7 @@ extern "C" unsigned long long g_harvest_span = 0, g_harvest_tex = 0, g_harvest_v
 extern "C" void Nv2aGlHarvestAllForSpan() { Nv2aGlHarvestAll(); ++g_harvest_span; g_full_harvest_epoch = g_texture_fetch_epoch; }
 static void Nv2aHarvestTexture(uint32_t addr, uint32_t size) {
     if (g_pgraph_batch_held) {
+        if (!Nv2aHarvestWhole()) { Nv2aGlHarvestBlocks(addr, size); return; }
         if (g_full_harvest_epoch != g_texture_fetch_epoch) { Nv2aGlHarvestAll(); ++g_harvest_tex; g_full_harvest_epoch = g_texture_fetch_epoch; }
         return;
     }
@@ -90,6 +102,10 @@ static void Nv2aHarvestTexture(uint32_t addr, uint32_t size) {
     }
 }
 
+static unsigned g_vertex_mirror_reset = 0; unsigned long long g_vertex_check_skips = 0;
+struct NopKind { uint32_t kind, a, b; unsigned long long n; }; static NopKind g_nops[24] = {};   // software methods by kind (GH_GPU_PROFILE)
+extern "C" void Nv2aSceneEffectsFrame();   // shader_scene.inc
+extern "C" { extern int g_ab_arm; bool Nv2aAbNamed(const char* name); void Nv2aAbFrame(double work); }
 unsigned long long g_surf_stats[4] = {};
 #include <unordered_map>
 int g_download_site = 0;
@@ -104,6 +120,27 @@ static Nv2aTimeline g_tl_all, g_tl_slow;
 static unsigned long long g_tl_over18=0, g_tl_over25=0;
 static double g_tl_max=0;
 static long long g_tl_prev_exit = 0, g_tl_prev_idle = 0;
+// GPU-thread-only staging for the depth operations between consecutive flips.
+static pace::Tick g_pace_depth_ticks=0;
+static unsigned g_pace_eligible=0, g_pace_compact=0;
+static uint64_t g_pace_prev_drops=0, g_pace_prev_queued=0;
+// Where the graphics card cannot keep up with the chosen rate, the driver lets several
+// frames pile up and then stops for all of them at once: some frames take 6 ms, others
+// 70. Never have more than two unfinished, so that each takes as long as the card needs.
+// GH_LEGACY_QUEUE=1 leaves it to the driver as before.
+// Its fences are numbered, so that others can tell from them what the card is done with:
+// what is sent now is done once g_frame_passed has reached g_frame_marked + 1.
+static unsigned long long g_frame_marked = 0, g_frame_passed = 0;   // render thread only; marked stays 0 without the fences
+static void LimitQueuedFrames() {
+    static const bool off = getenv("GH_LEGACY_QUEUE") != nullptr;
+    static GLsync fence[2]; static unsigned long long number[2]; static unsigned next = 0;
+    if (off || !__glewFenceSync || !__glewClientWaitSync || !__glewDeleteSync) return;
+    if (fence[next]) {
+        const GLenum r = glClientWaitSync(fence[next], GL_SYNC_FLUSH_COMMANDS_BIT, 1000000000ull); glDeleteSync(fence[next]);
+        if (r == GL_ALREADY_SIGNALED || r == GL_CONDITION_SATISFIED) g_frame_passed = number[next];
+    }
+    fence[next] = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0); number[next] = ++g_frame_marked; next ^= 1; glFlush();
+}
 extern "C" void Nv2aGlFrameTimelineLog() {
     auto f = [](const Nv2aTimeline& t, char* b, size_t n) {
         double k = t.n ? 1.0 / t.n : 0;
@@ -111,16 +148,17 @@ extern "C" void Nv2aGlFrameTimelineLog() {
                  t.n, t.work * k, t.idle * k, t.stall * k, t.present * k, t.total * k);
     };
     char a[200], s[200]; f(g_tl_all, a, sizeof a); f(g_tl_slow, s, sizeof s);
-    Nv2aGlLog("frame timeline: all %s; slow (>40 ms) %s; async presents %llu, dropped %llu", a, s, g_present_async, g_present_dropped);
+    Nv2aGlLog("frame timeline: all %s; slow (>40 ms) %s; async presents %llu, dropped %llu (monitor busy %llu, renderer waited %llu, in vain %llu, not taken yet %llu)", a, s, g_present_async, g_present_dropped, g_present_why[0], g_present_why[1], g_present_why[2], g_present_why[3]);
     Nv2aGlLog("frame pacing: %llu frames, >18ms %llu, >25ms %llu, max %.2f ms (GPU-thread flip intervals, not monitor delivery)",
         g_tl_all.n, g_tl_over18, g_tl_over25, g_tl_max);
     g_tl_over18=g_tl_over25=0; g_tl_max=0;
     g_tl_all = {}; g_tl_slow = {};
 }
+#include "slow_frames.inc"
 unsigned long long g_vertex_mirror_stats[2] = {};   // glBufferSubData calls, bytes
 // Native port: draw-state caches (OpenGL_draw_state_update); anything else that
 // changes the cached GL state clears these.
-static bool g_fixed_gl_state_valid = false, g_scissor_viewport_valid = false;
+
 static bool Nv2aGlDebugChecks() {
     static const bool enabled = [] { char v[2] = {}; return GetEnvironmentVariableA("GH_GPU_DEBUG", v, sizeof v) == 1 && v[0] == '1'; }();
     return enabled;
@@ -147,6 +185,7 @@ static bool Nv2aOwnedPendingRange(uint32_t addr, uint32_t size);
 static void Nv2aOwnedDescribe(uint32_t addr, uint32_t len, char* out, size_t cap);
 static GLuint Nv2aOwnedMatchDepth(uint32_t physical, uint32_t length, uint32_t width, uint32_t height, uint32_t pitch);
 static void Nv2aOwnedCopyDepthAsColor(GLuint src, GLuint dst, uint32_t width, uint32_t height, GLenum dst_format);
+static bool Nv2aOwnedDiscardForClear(uint32_t addr, uint32_t len);
 static void Nv2aOwnedCopyFlipped(GLuint src, GLuint dst, uint32_t width, uint32_t height);
 static void Nv2aOwnedDiscardTextureLocked(GLuint tex, uint32_t addr, uint32_t len);
 static void Nv2aOwnedMarkSuperseded(uint32_t addr, uint32_t len, GLuint tex);
@@ -159,6 +198,15 @@ namespace { extern bool g_owned_sync; }
 static std::unordered_map<int, unsigned long long> g_download_counts;
 extern "C" unsigned long long g_nv2a_present_epoch;
 unsigned long long g_nv2a_shader_compiles = 0, g_nv2a_texture_uploads = 0, g_nv2a_surface_uploads = 0;
+// Native port: set by OpenGL_draw_clear around its surface update when the clear
+// overwrites every byte of the colour [0] / zeta [1] surface (no upload needed).
+static bool g_clear_covers[2] = {false, false};
+static bool g_in_clear = false;
+unsigned long long g_alias_conversions[2] = {0, 0};   // depth->colour, colour->depth
+static const bool g_no_alias_convert = getenv("GH_NO_ALIAS_CONVERT") != nullptr;   // A/B diagnostics
+static void Nv2aAliasDepthToColour(GLuint depth, GLuint colour, uint32_t width, uint32_t height);
+static void Nv2aAliasColourToDepth(GLuint colour, GLuint depth, uint32_t width, uint32_t height);
+unsigned long long g_clear_skipped_uploads = 0;
 extern "C" void Nv2aGlPresent(NV2AState* d);
 extern "C" void Nv2aGlReapFences();
 extern "C" void update_irq(NV2AState *d);
@@ -576,6 +624,7 @@ static unsigned int kelvin_map_polygon_mode(uint32_t parameter);
 static unsigned int kelvin_map_texgen(uint32_t parameter, unsigned int channel);
 static uint64_t fnv_hash(const uint8_t *data, size_t len);
 static uint64_t fast_hash(const uint8_t *data, size_t len, unsigned int samples);
+#include "texture_packs.inc"   // native port: texture dump mode
 
 /* PGRAPH - accelerated 2d/3d drawing engine */
 
@@ -678,6 +727,11 @@ static void pgraph_rdi_write(PGRAPHState *pg,
 extern "C" uint32_t pgraph_read(NV2AState *d, uint32_t addr)
 {
 	PGRAPHState *pg = &d->pgraph;
+	// Native port: a plain register read is one aligned 32-bit load with no side
+	// effect; it does not wait for the GPU thread's batch lock (the title polls
+	// such registers from its render loop). Interrupt and RDI reads keep the lock.
+	if (addr != NV_PGRAPH_INTR && addr != NV_PGRAPH_INTR_EN && addr != NV_PGRAPH_RDI_DATA)
+		return *reinterpret_cast<volatile uint32_t*>(&pg->regs[addr]);
 	qemu_mutex_lock(&pg->pgraph_lock);
 	uint32_t result = 0;
 	switch (addr) {
@@ -871,7 +925,7 @@ static void Nv2aAttribValue(unsigned i, const GLfloat* value) {
 }
 static unsigned long long g_uniform_calls = 0, g_uniform_skips = 0;
 static bool Nv2aUniformChanged(ShaderBinding* binding, unsigned slot, const void* data, size_t bytes) {
-    assert(slot < 82 && bytes <= 64);
+    assert(slot < 83 && bytes <= 64);
     auto& c = binding->uniform_cache->slots[slot];
     if (!Nv2aLegacyState() && c.bytes == bytes && !memcmp(c.data,data,bytes)) { ++g_uniform_skips; return false; }
     memcpy(c.data,data,bytes); c.bytes=bytes; ++g_uniform_calls; return true;
@@ -921,8 +975,10 @@ extern "C" void Nv2aDrawDumpFrame() {
         }
         g_dump_draws.clear();
     }
-    { static const unsigned long long at = getenv("GH_DRAW_DUMP_FRAME") ? strtoull(getenv("GH_DRAW_DUMP_FRAME"), nullptr, 10) : 0;   // test trigger
-      if (at && g_nv2a_present_epoch == at) InterlockedExchange(&g_draw_dump_request, 1); }
+    { static std::vector<unsigned long long> at;   // test trigger: GH_DRAW_DUMP_FRAME=N[,N...]
+      static bool parsed = false;
+      if (!parsed) { parsed = true; if (const char* v = getenv("GH_DRAW_DUMP_FRAME")) for (const char* q = v; *q; ) { char* e; unsigned long long n = strtoull(q, &e, 10); if (e == q) break; at.push_back(n); q = *e ? e + 1 : e; } }
+      for (unsigned long long n : at) if (n && g_nv2a_present_epoch == n) InterlockedExchange(&g_draw_dump_request, 1); }
     if (InterlockedExchange(&g_draw_dump_request, 0)) { g_dump_state = 1; g_dump_draws.clear(); Nv2aGlLog("draw dump: recording frame %llu", g_nv2a_present_epoch + 1); }
 }
 static void Nv2aDumpBegin(PGRAPHState* pg) {
@@ -945,9 +1001,19 @@ static void Nv2aDumpEnd(PGRAPHState* pg) {
     { int n = 0; for (int a = 0; a < NV2A_VERTEXSHADER_ATTRIBUTES && n < (int)sizeof d.attrs - 40; ++a) { const VertexAttribute& va = pg->vertex_attributes[a];
         if (va.count) n += snprintf(d.attrs + n, sizeof d.attrs - n, " v%d:t%u c%u s%u @%x%s", a, va.format, va.count, va.stride, va.offset, va.dma_select ? "B" : "");
         else if (va.inline_value[0] || va.inline_value[1] || va.inline_value[2]) n += snprintf(d.attrs + n, sizeof d.attrs - n, " v%d:inline(%g,%g,%g,%g)", a, va.inline_value[0], va.inline_value[1], va.inline_value[2], va.inline_value[3]); } }
+    {   // camera line: the projection and view this draw's constants hold
+        auto v = [&](int c) { return (const float*)pg->vsh_constants[c]; };
+        Nv2aGlLog("dumpcam %zu prog %u zw %u bl %u tex %x surf %x n %u | vp %g %g | P %g %g %g %g | M %.3f %.3f %.3f %.2f | V %.3f %.3f %.3f %.2f | T %.2f %.2f %.2f", g_dump_draws.size(), d.program, (d.c0 >> 24) & 1, (d.blend >> 3) & 1,
+            d.texoff[0], d.surf, d.count, v(58)[0], v(59)[0], v(99)[0], v(100)[1], v(101)[2], v(101)[3], v(96)[0], v(96)[1], v(96)[2], v(96)[3], v(120)[0], v(120)[1], v(120)[2], v(120)[3], v(96)[3], v(97)[3], v(98)[3]);
+    }
     g_dump_draws.push_back(d);
 }
 
+#include "ray_config.hpp"
+namespace gh_rt {
+static bool start(PGRAPHState* pg, unsigned count, bool multi = false, bool lasting = false);
+static void finish();
+}
 void OpenGL_draw_arrays(NV2AState *d)
 {
 	PGRAPHState *pg = &d->pgraph;
@@ -959,7 +1025,8 @@ void OpenGL_draw_arrays(NV2AState *d)
 
 	pgraph_bind_vertex_attributes(d, pg->draw_arrays_max_count,
 		false, 0);
-	Nv2aProf gldraw_scope(19);
+	Nv2aProf gldraw_scope(19); LongCall long_draw("draw", pg->shader_binding);
+    const bool recording = gh_rt::enabled() && gh_rt::start(pg, 0, true);
     if (!Nv2aLegacyState() && pg->draw_arrays_length == 1) {
         glDrawArrays(pg->shader_binding->gl_primitive_mode, pg->gl_draw_arrays_start[0], pg->gl_draw_arrays_count[0]);
     } else {
@@ -968,6 +1035,7 @@ void OpenGL_draw_arrays(NV2AState *d)
 		pg->gl_draw_arrays_count,
 		pg->draw_arrays_length);
     }
+    if (recording) gh_rt::finish();
 
 	OpenGL_draw_end(d);
 }
@@ -1007,9 +1075,11 @@ void OpenGL_draw_inline_buffer(NV2AState *d)
 		}
 	}
 
-	Nv2aProf gldraw_scope(19);
+	Nv2aProf gldraw_scope(19); LongCall long_draw("draw", pg->shader_binding);
+    const bool recording = gh_rt::enabled() && gh_rt::start(pg, pg->inline_buffer_length);
 	glDrawArrays(pg->shader_binding->gl_primitive_mode,
 		0, pg->inline_buffer_length);
+    if (recording) gh_rt::finish();
 
 	OpenGL_draw_end(d);
 }
@@ -1024,9 +1094,11 @@ void OpenGL_draw_inline_array(NV2AState *d)
 	assert(pg->shader_binding);
 
 	unsigned int index_count = pgraph_bind_inline_array(d);
-	Nv2aProf gldraw_scope(19);
+	Nv2aProf gldraw_scope(19); LongCall long_draw("draw", pg->shader_binding);
+    const bool recording = gh_rt::enabled() && gh_rt::start(pg, index_count);
 	glDrawArrays(pg->shader_binding->gl_primitive_mode,
 		0, index_count);
+    if (recording) gh_rt::finish();
 
 	OpenGL_draw_end(d);
 }
@@ -1086,17 +1158,21 @@ void OpenGL_draw_inline_elements(NV2AState *d)
 	GLsizeiptr index_offset = ring_offset;
 	ring_offset += index_bytes;
 
-	Nv2aProf gldraw_scope(19);
+	Nv2aProf gldraw_scope(19); LongCall long_draw("draw", pg->shader_binding);
+    const bool recording = gh_rt::enabled() && gh_rt::start(pg, pg->inline_elements_length, false, true);
 	glDrawRangeElements(pg->shader_binding->gl_primitive_mode,
 		min_element, max_element,
 		pg->inline_elements_length,
 		GL_UNSIGNED_SHORT, // Cxbx-Reloaded TODO : Restore GL_UNSIGNED_INT once HLE_draw_inline_elements can draw using uint32_t
 		(void*)(uintptr_t)index_offset);
+    if (recording) gh_rt::finish();
 
 	OpenGL_draw_end(d);
 }
 
 static GLfloat g_line_limits[2] = {};
+#include "ambient_occlusion.inc"
+#include "soft_shadows.inc"
 static GLfloat g_line_width = -1.0f;
 static void pgraph_apply_line_width(PGRAPHState *pg)
 {
@@ -1161,6 +1237,7 @@ static void Nv2aApplyFixedState(PGRAPHState* pg, bool delta) {
             NV_PGRAPH_SETUPRASTER_FRONTFACE | NV_PGRAPH_SETUPRASTER_POFFSETFILLENABLE |
             NV_PGRAPH_SETUPRASTER_POFFSETLINEENABLE | NV_PGRAPH_SETUPRASTER_POFFSETPOINTENABLE;
     }
+	if (g_soft.see_through) fixed_key.blend ^= 0x80000000u;   // another blend function than the same registers give elsewhere
 	static FixedGlKey last_fixed_key;
     const FixedGlKey previous = last_fixed_key;
     const bool force = !g_fixed_gl_state_valid || !delta;
@@ -1190,7 +1267,9 @@ static void Nv2aApplyFixedState(PGRAPHState* pg, bool delta) {
 			NV_PGRAPH_BLEND_DFACTOR);
 		assert(sfactor < ARRAY_SIZE(pgraph_blend_factor_map));
 		assert(dfactor < ARRAY_SIZE(pgraph_blend_factor_map));
-		glBlendFunc(pgraph_blend_factor_map[sfactor],
+		if (g_soft.see_through)   // soft shadows: the colour is a distance and must not be mixed
+			glBlendFuncSeparate(GL_ONE, GL_ZERO, pgraph_blend_factor_map[sfactor], pgraph_blend_factor_map[dfactor]);
+		else glBlendFunc(pgraph_blend_factor_map[sfactor],
 			pgraph_blend_factor_map[dfactor]);
 
 		uint32_t equation = GET_MASK(blend,
@@ -1363,11 +1442,29 @@ void OpenGL_draw_state_update(NV2AState *d)
 	bool stencil_test = control_1
 		& NV_PGRAPH_CONTROL_1_STENCIL_TEST_ENABLE;
 
+	AoBeforeDraw(pg);
+	SoftBeforeDraw(pg);
 	pgraph_update_surface(d, true, true, depth_test || stencil_test);
+	{   // Native port: world/frontend frame classification for bloom (resolution.inc).
+		// Every linear colour target is tracked (frontend draws can use a
+		// different clip size); only the presented one's count is used.
+		if (pg->surface_type != NV097_SET_SURFACE_FORMAT_TYPE_SWIZZLE) {
+			bool mip = false;
+			for (int t = 0; t < 4 && !mip; ++t)
+				mip = (pg->regs[NV_PGRAPH_TEXCTL0_0 + t * 4] & NV_PGRAPH_TEXCTL0_0_ENABLE) && GET_MASK(pg->regs[NV_PGRAPH_TEXFMT0 + t * 4], NV_PGRAPH_TEXFMT0_MIPMAP_LEVELS) > 1;
+			const bool world_draw = depth_test && (control_0 & NV_PGRAPH_CONTROL_0_ZWRITEENABLE) && mip;
+			const bool solid = depth_test && (control_0 & NV_PGRAPH_CONTROL_0_ZWRITEENABLE); float cam[4];
+			Nv2aSceneDraw(pg->gl_color_buffer, world_draw, solid, solid && AoReadCamera(pg->vsh_constants, cam));
+			AoCountDraw(pg, world_draw);
+		}
+	}
 
+    const int ao_mark = AoWantedMark(pg);
     Nv2aApplyFixedState(pg, !Nv2aLegacyFixedState());
+    if (ao_mark >= 0) AoSetMark(ao_mark);
 	pgraph_bind_shaders(pg);
 	pgraph_bind_textures(d);
+	SoftBindOverlay(pg);
 	// Rect (texel-addressed) stages divide by the GL size; render-scaled copies are larger.
 	for (int t = 0; t < NV2A_MAX_TEXTURES; ++t) {
 		GLint loc = pg->shader_binding->tex_scale_loc[t];
@@ -1635,7 +1732,26 @@ void OpenGL_draw_clear(NV2AState *d)
 	}
 
 	if (gl_mask) {
+		{   // Native port: a clear of every byte of a surface needs no upload of its old memory.
+			unsigned int sw, sh; pgraph_get_surface_dimensions(pg, &sw, &sh);
+			bool full = GET_MASK(pg->regs[NV_PGRAPH_CLEARRECTX], NV_PGRAPH_CLEARRECTX_XMIN) == 0 && GET_MASK(pg->regs[NV_PGRAPH_CLEARRECTY], NV_PGRAPH_CLEARRECTY_YMIN) == 0 &&
+			            GET_MASK(pg->regs[NV_PGRAPH_CLEARRECTX], NV_PGRAPH_CLEARRECTX_XMAX) + 1 >= sw && GET_MASK(pg->regs[NV_PGRAPH_CLEARRECTY], NV_PGRAPH_CLEARRECTY_YMAX) + 1 >= sh &&
+			            pg->surface_shape.clip_x == 0 && pg->surface_shape.clip_y == 0;
+			uint32_t cs = pg->clear_surface, cf = pg->surface_shape.color_format;
+			bool rgb = (cs & NV097_CLEAR_SURFACE_R) && (cs & NV097_CLEAR_SURFACE_G) && (cs & NV097_CLEAR_SURFACE_B);
+			g_clear_covers[0] = full && write_color && rgb && ((cs & NV097_CLEAR_SURFACE_A) || cf == NV097_SET_SURFACE_FORMAT_COLOR_LE_R5G6B5 ||
+			    cf == NV097_SET_SURFACE_FORMAT_COLOR_LE_X8R8G8B8_Z8R8G8B8 || cf == NV097_SET_SURFACE_FORMAT_COLOR_LE_X8R8G8B8_O8R8G8B8);
+			g_clear_covers[1] = full && write_zeta && (cs & NV097_CLEAR_SURFACE_Z) &&
+			    (pg->surface_shape.zeta_format == NV097_SET_SURFACE_FORMAT_ZETA_Z16 || (cs & NV097_CLEAR_SURFACE_STENCIL));
+			static const bool no_discard = getenv("GH_NO_CLEAR_DISCARD") != nullptr;   // A/B diagnostics
+			if (no_discard) g_clear_covers[0] = g_clear_covers[1] = false;
+		}
+		AoBeforeClear(pg, gl_mask);
+		SoftBeforeClear(pg, write_color);
+		g_in_clear = true;
 		pgraph_update_surface(d, true, write_color, write_zeta);
+		g_in_clear = false;
+		g_clear_covers[0] = g_clear_covers[1] = false;
 
 		glEnable(GL_SCISSOR_TEST);
 
@@ -1677,6 +1793,7 @@ void OpenGL_draw_clear(NV2AState *d)
 			glDisable(GL_DITHER);
 		}
 
+		if (g_dump_state == 1) Nv2aGlLog("dumpcam clear mask %#x surf %x rect %u %u %u %u", gl_mask, pg->surface_color.bound_addr, xmin, ymin, xmax, ymax);
 		glClear(gl_mask);
 
 		glDisable(GL_SCISSOR_TEST);
@@ -1705,26 +1822,62 @@ static uint32_t g_current_method = 0;
 // pages become a pending owned surface (any CPU access or texture/vertex
 // fetch completes the download exactly as for a rendered surface). Other
 // blits use the CPU path. GH_CPU_BLITS=1 forces the CPU path for comparison.
-static unsigned long long g_gpu_blits = 0, g_cpu_blits = 0;
+static unsigned long long g_gpu_blits = 0, g_cpu_blits = 0, g_pending_blits = 0;
 static bool Nv2aTryGpuBlit(NV2AState* d, uint32_t src, uint32_t dst, unsigned bpp) {
     PGRAPHState* pg = &d->pgraph;
     ImageBlitState* b = &pg->image_blit;
     ContextSurfaces2DState* cs = &pg->context_surfaces_2d;
     Surface* s = &pg->surface_color;
     static const bool disabled = getenv("GH_CPU_BLITS") != nullptr;
-    if (disabled || g_owned_sync || !pg->opengl_enabled || bpp != 4 || cs->color_format != NV062_SET_COLOR_FORMAT_LE_A8R8G8B8) return false;
-    if (b->in_x || b->in_y || b->out_x || b->out_y || !b->width || !b->height) return false;
-    if (!pg->gl_color_buffer || !s->bound_valid || s->bound_swizzle || s->bound_fmt != GL_RGBA8 || s->buffer_dirty) return false;
-    if (s->bound_addr != src || s->bound_pitch != cs->source_pitch || cs->dest_pitch != cs->source_pitch) return false;
-    if (b->width > s->bound_w || b->height != s->bound_h || b->width * 4u > cs->dest_pitch) return false;
+    // A refused copy costs the picture its resolution: say which check, once per check.
+    auto refuse = [&](int line) {
+        static std::set<int> told;
+        if (told.insert(line).second)
+            Nv2aGlLog("2D blit not on GPU (line %d): %#x+(%u,%u) pitch %u -> %#x+(%u,%u) pitch %u, %ux%u fmt %#x; colour %#x %ux%u pitch %u fmt %#x dirty %d gen %llu/%llu; zeta %#x %ux%u pitch %u fmt %#x draw %d buffer %d; frame %llu",
+                line, src, b->in_x, b->in_y, cs->source_pitch, dst, b->out_x, b->out_y, cs->dest_pitch, b->width, b->height, cs->color_format,
+                s->bound_valid ? s->bound_addr : 0, s->bound_w, s->bound_h, s->bound_pitch, s->bound_fmt, s->buffer_dirty,
+                (unsigned long long)Nv2aGlRangeGeneration(src, cs->source_pitch * std::max(1u, (unsigned)b->height)), (unsigned long long)s->memory_gen,
+                pg->surface_zeta.bound_valid ? pg->surface_zeta.bound_addr : 0, pg->surface_zeta.bound_w, pg->surface_zeta.bound_h, pg->surface_zeta.bound_pitch,
+                pg->surface_zeta.bound_fmt, pg->surface_zeta.draw_dirty, pg->surface_zeta.buffer_dirty, g_nv2a_present_epoch);
+        return false;
+    };
+    if (disabled || g_owned_sync || !pg->opengl_enabled || bpp != 4 || cs->color_format != NV062_SET_COLOR_FORMAT_LE_A8R8G8B8) return refuse(__LINE__);
+    if (b->in_x || b->in_y || b->out_x || b->out_y || !b->width || !b->height) return refuse(__LINE__);
+    if (cs->dest_pitch != cs->source_pitch || b->width * 4u > cs->dest_pitch) return refuse(__LINE__);
     const uint32_t len = cs->dest_pitch * b->height;
-    if (dst < src + len && src < dst + len) return false;
-    if (dst >= d->vram_size || len > d->vram_size - dst) return false;
+    if (dst < src + len && src < dst + len) return refuse(__LINE__);
+    if (dst >= d->vram_size || len > d->vram_size - dst) return refuse(__LINE__);
+    // GH_LEGACY_DEPTH_BLIT=1: only the bound picture, never over a depth buffer.
+    static const bool legacy = getenv("GH_LEGACY_DEPTH_BLIT") != nullptr;
+    auto publish = [&] { g_download_site = 0x9F; pgraph_update_surface(d, false, true, true); g_download_site = 0; };   // as the CPU path does first
+    // The copy replaces every byte of memory last bound as a depth buffer (the
+    // Reaper's room copy at 0x98c000 can be). Its next depth use sees the new
+    // write generation and converts the copy's bytes on the GPU.
     Surface* z = &pg->surface_zeta;
-    if (z->bound_valid && dst < z->bound_addr + z->bound_pitch * z->bound_h && z->bound_addr < dst + len) return false;
-    // The GL surface must still match guest memory (no CPU write to the source since).
-    Nv2aGlHarvestRange(src, len);
-    if (Nv2aGlRangeGeneration(src, len) > s->memory_gen) return false;
+    if (z->bound_valid && dst < z->bound_addr + z->bound_pitch * z->bound_h && z->bound_addr < dst + len) {
+        if (legacy || dst != z->bound_addr || cs->dest_pitch != z->bound_pitch || b->height != z->bound_h || b->width * 4u != cs->dest_pitch ||
+            b->width != z->bound_w || z->bound_swizzle || z->bound_fmt != GL_DEPTH24_STENCIL8) return refuse(__LINE__);
+        publish();
+        if (z->draw_dirty) return refuse(__LINE__);
+    }
+    GLuint source = 0;
+    if (pg->gl_color_buffer && s->bound_valid && !s->bound_swizzle && s->bound_fmt == GL_RGBA8 && !s->buffer_dirty &&
+        s->bound_addr == src && s->bound_pitch == cs->source_pitch && b->width <= s->bound_w && b->height == s->bound_h) {
+        // The GL surface must still match guest memory (no CPU write to the source since).
+        Nv2aGlHarvestRange(src, len);
+        if (Nv2aGlRangeGeneration(src, len) > s->memory_gen) return refuse(__LINE__);
+        source = pg->gl_color_buffer;
+    } else {
+        // A finished picture that is no longer the bound one: the Reaper is drawn
+        // into 0x860000 before the room is copied. While its record is pending
+        // its texture owns those pages, so nothing else can have written them.
+        // (On the CPU path the whole room came back at 640x480 while he was about.)
+        if (legacy) return refuse(__LINE__);
+        publish();
+        source = Nv2aOwnedMatch(src, len, b->width, b->height, 4, GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV, false, cs->source_pitch);
+        if (!source) return refuse(__LINE__);
+        if (++g_pending_blits % 3000 == 1) Nv2aGlLog("2D blit from a finished picture kept on GPU (%llu so far): %#x -> %#x", g_pending_blits, src, dst);
+    }
 
     struct BlitTarget { uint32_t addr, w, h, pitch; GLuint tex; };
     static std::vector<BlitTarget> targets;
@@ -1732,6 +1885,7 @@ static bool Nv2aTryGpuBlit(NV2AState* d, uint32_t src, uint32_t dst, unsigned bp
     BlitTarget* t = nullptr;
     for (auto& c : targets) if (c.addr == dst && c.w == b->width && c.h == b->height && c.pitch == cs->dest_pitch) t = &c;
     if (!t) {
+        if (targets.size() >= 8 && targets[0].tex == source) return refuse(__LINE__);
         if (targets.size() >= 8) { Nv2aOwnedRetireTexture(targets[0].tex); Nv2aForeignDeleteTextures(1, &targets[0].tex); targets.erase(targets.begin()); }
         BlitTarget c{dst, b->width, b->height, cs->dest_pitch, 0};
         glGenTextures(1, &c.tex);
@@ -1743,11 +1897,13 @@ static bool Nv2aTryGpuBlit(NV2AState* d, uint32_t src, uint32_t dst, unsigned bp
     ++g_nv2a_render_serial;
     Nv2aOwnedLock();   // recursive; spans discard + copy + registration so no fault sees a gap
     Nv2aOwnedDiscardTextureLocked(t->tex, dst, len);
+    // Older pictures wholly inside the overwritten memory need no download.
+    if (!legacy && b->width * 4u == cs->dest_pitch && Nv2aOwnedPendingRange(dst, len)) Nv2aOwnedDiscardForClear(dst, len);
     static GLuint fbo[2] = {};
     if (!fbo[0]) glGenFramebuffers(2, fbo);
     GLint read = 0, draw = 0; glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read); glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw);
     GLboolean scissor = glIsEnabled(GL_SCISSOR_TEST); if (scissor) glDisable(GL_SCISSOR_TEST);
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo[0]); glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, pg->gl_color_buffer, 0);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo[0]); glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, source, 0);
     glReadBuffer(GL_COLOR_ATTACHMENT0);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo[1]); glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t->tex, 0);
     glDrawBuffer(GL_COLOR_ATTACHMENT0);
@@ -2034,6 +2190,8 @@ void pgraph_handle_method(NV2AState *d,
 			 * but nothing obvious sticks out. Weird.
 			 */
 			if (parameter != 0) {
+				if (g_nv2a_profile_enabled) { const uint32_t a = pg->regs[NV_PGRAPH_ZSTENCILCLEARVALUE], b = pg->regs[NV_PGRAPH_COLORCLEARVALUE];
+					for (auto& k : g_nops) if (!k.n || (k.kind == parameter && k.a == a)) { k.kind = parameter; k.a = a; k.b = b; ++k.n; break; } }
 				assert(!(pg->pending_interrupts & NV_PGRAPH_INTR_ERROR));
 
 				SET_MASK(pg->regs[NV_PGRAPH_TRAPPED_ADDR],
@@ -2053,7 +2211,7 @@ void pgraph_handle_method(NV2AState *d,
 				qemu_mutex_unlock_iothread();
 
 				while (pg->pending_interrupts & NV_PGRAPH_INTR_ERROR) {
-					qemu_cond_wait(&pg->interrupt_cond, &pg->pgraph_lock);
+					qemu_cond_wait_gpu(&pg->interrupt_cond, &pg->pgraph_lock);
 				}
 			}
 			break;
@@ -2113,12 +2271,20 @@ void pgraph_handle_method(NV2AState *d,
 					break;
 				}
 
-				qemu_cond_wait(&pg->flip_3d, &pg->pgraph_lock);
+				qemu_cond_wait_gpu(&pg->flip_3d, &pg->pgraph_lock);
 			}
+			while (Nv2aFlipTooEarly())
+				if (!SleepConditionVariableCS(&g_field_edge, &pg->pgraph_lock.cs, 2)) Nv2aOwnedServiceFences();
+			perfpanel::game_frames.fetch_add(1, std::memory_order_relaxed);
 
 			// TODO: Remove this when the AMD crash is solved in vblank_thread
-			pgraph_check_gl_errors("in the frame before this flip");
-			{   // Diagnostic: GPU timestamp at each flip, read four frames later (no stall).
+			// Reading errors also synchronises with the driver. They stay recorded
+			// until read. The wait is about 8 ms with a busy card, so in play the check
+			// waits for a frame that is loading textures anyway, or a minute.
+			static unsigned error_flips = 0;
+			++error_flips;
+			if (!Nv2aQuietHandoff() || error_flips == 1 || (error_flips > 64 && g_slow_n[kSlowNames] >= 8) || error_flips > 6000) { if (error_flips > 1) error_flips = 1; LongCall long_check("error check"); pgraph_check_gl_errors("in the frame before this flip"); }
+			if (!Nv2aQuietHandoff()) {   // Diagnostic: GPU timestamp at each flip, read four frames later (no stall).
 				static GLuint q[8]; static uint64_t flips = 0, last_ts = 0;
 				if (!q[0]) glGenQueries(8, q);
 				if (flips >= 4) {
@@ -2128,19 +2294,65 @@ void pgraph_handle_method(NV2AState *d,
 				}
 				glQueryCounter(q[flips % 8], GL_TIMESTAMP); ++flips;
 			}
+			// GH_GPU_COST=1: the card's own time per frame and the pixels it shaded, one line
+			// per 30 frames. Tells "more was drawn" from "the same costs more".
+			static const bool gpu_cost = [] { char v[2] = {}; return GetEnvironmentVariableA("GH_GPU_COST", v, sizeof v) == 1 && v[0] == '1'; }();
+			if (gpu_cost) {
+				static GLuint q[8][2]; static uint64_t n = 0; static double ms = 0, worst = 0, pixels = 0;
+				if (!q[0][0]) glGenQueries(16, &q[0][0]);
+				else { glEndQuery(GL_TIME_ELAPSED); glEndQuery(GL_FRAGMENT_SHADER_INVOCATIONS_ARB); ++n; }
+				if (n >= 6) {
+					GLuint64 t = 0, p = 0; glGetQueryObjectui64v(q[(n - 6) % 8][0], GL_QUERY_RESULT, &t); glGetQueryObjectui64v(q[(n - 6) % 8][1], GL_QUERY_RESULT, &p);
+					ms += t / 1e6; worst = std::max(worst, t / 1e6); pixels += p / 1e6;
+					if (n % 30 == 0) { Nv2aGlLog("gpu cost: frame %llu (epoch %llu) mean %.3f ms worst %.3f ms, %.1f million pixels", (unsigned long long)n, g_nv2a_present_epoch, ms / 30, worst, pixels / 30); ms = worst = pixels = 0; }
+				}
+				glBeginQuery(GL_TIME_ELAPSED, q[n % 8][0]); glBeginQuery(GL_FRAGMENT_SHADER_INVOCATIONS_ARB, q[n % 8][1]);
+			}
 			LARGE_INTEGER tl_stalled; QueryPerformanceCounter(&tl_stalled);
 			Nv2aGlReapFences();
 			Nv2aGlPresent(d);
+			LimitQueuedFrames();
 			{   LARGE_INTEGER tl_exit, fq; QueryPerformanceCounter(&tl_exit); QueryPerformanceFrequency(&fq);
 				if (g_tl_prev_exit) {
 					double ms = 1000.0 / fq.QuadPart;
 					double idle = (tl_idle - g_tl_prev_idle) * ms, total = (tl_exit.QuadPart - g_tl_prev_exit) * ms;
 					double work = (tl_enter.QuadPart - g_tl_prev_exit) * ms - idle;
+                    SlowFrameEnd(work); Nv2aAbFrame(work); Nv2aSceneEffectsFrame();
+                    // Private QA can only fit a few seconds of gameplay after
+                    // boot and menus. Use the existing flip QPCs in short bins.
+                    static const bool rtTrace = getenv("GH_RT_TRACE") != nullptr;
+                    if (rtTrace) {
+                        static unsigned count=0, late=0;
+                        static double elapsed=0, busy=0, worst=0;
+                        static uint64_t lastDrops=0;
+                        elapsed+=total; busy+=work; worst=std::max(worst,total);
+                        if(total>18.) ++late;
+                        if(++count==60) {
+                            Nv2aGlLog("RT flips %llu: avg %.3f ms, work %.3f ms, max %.3f ms, over18 %u, drops %llu",
+                                g_nv2a_present_epoch,elapsed/count,busy/count,worst,late,
+                                (unsigned long long)(g_present_dropped-lastDrops));
+                            count=late=0; elapsed=busy=worst=0; lastDrops=g_present_dropped;
+                        }
+                    }
                     g_tl_over18 += total > 18.0; g_tl_over25 += total > 25.0; g_tl_max = std::max(g_tl_max, total);
 					double stall = (tl_stalled.QuadPart - tl_enter.QuadPart) * ms, present = (tl_exit.QuadPart - tl_stalled.QuadPart) * ms;
 					for (Nv2aTimeline* t : { &g_tl_all, total > 40.0 ? &g_tl_slow : nullptr }) if (t) {
 						++t->n; t->work += work; t->idle += idle; t->stall += stall; t->present += present; t->total += total; }
 				}
+                const auto qt=tl_exit.QuadPart;
+                if (g_tl_prev_exit && pace::InWindow(qt)) {
+                    const auto idle=tl_idle-g_tl_prev_idle;
+                    pace::render.Add({qt,g_nv2a_present_epoch,qt-g_tl_prev_exit,tl_enter.QuadPart-g_tl_prev_exit-idle,
+                        idle,tl_stalled.QuadPart-tl_enter.QuadPart,qt-tl_stalled.QuadPart,g_pace_depth_ticks,
+                        g_pace_eligible,g_pace_compact,unsigned(g_present_dropped-g_pace_prev_drops),
+                        unsigned(g_present_async-g_pace_prev_queued)});
+                }
+                if (pace::Open()) {
+                    g_pace_eligible=g_pace_compact=0;
+                    g_pace_depth_ticks=0;
+                    g_pace_prev_drops=g_present_dropped;
+                    g_pace_prev_queued=g_present_async;
+                }
 				g_tl_prev_exit = tl_exit.QuadPart; g_tl_prev_idle = g_gpu_idle_ticks; }
 			NV2A_DPRINTF("flip stall done\n");
 			break;
@@ -3003,7 +3215,7 @@ void pgraph_handle_method(NV2AState *d,
             if (parameter || pg->draw_begin_active)
                 Nv2aGlUnknown("vertex cache invalidation parameter %#x or inside BEGIN not provided", parameter);
             Nv2aGlHarvestAll(); ++g_harvest_vtx_invalidate;
-            memset(pg->vertex_memory_generation, 0, sizeof(pg->vertex_memory_generation));
+            memset(pg->vertex_memory_generation, 0, sizeof(pg->vertex_memory_generation)); ++g_vertex_mirror_reset;
             for (auto& attribute : pg->vertex_attributes) attribute.converted_elements=0;
             break;
 
@@ -3771,7 +3983,7 @@ static void pgraph_switch_context(NV2AState *d, unsigned int channel_id)
 
         // wait for the interrupt to be serviced
 		while (d->pgraph.pending_interrupts & NV_PGRAPH_INTR_CONTEXT_SWITCH) {
-			qemu_cond_wait(&d->pgraph.interrupt_cond, &d->pgraph.pgraph_lock);
+			qemu_cond_wait_gpu(&d->pgraph.interrupt_cond, &d->pgraph.pgraph_lock);
 		}
 	}
 }
@@ -3813,7 +4025,7 @@ void pgraph_load_transform_constants(NV2AState *d, unsigned subchannel, uint32_t
 }
 static void pgraph_wait_fifo_access(NV2AState *d) {
     while (!(d->pgraph.regs[NV_PGRAPH_FIFO] & NV_PGRAPH_FIFO_ACCESS)) {
-		qemu_cond_wait(&d->pgraph.fifo_access_cond, &d->pgraph.pgraph_lock);
+		qemu_cond_wait_gpu(&d->pgraph.fifo_access_cond, &d->pgraph.pgraph_lock);
 	}
 }
 
@@ -4073,8 +4285,51 @@ static bool Nv2aLegacyConstants() {
 }
 static unsigned long long g_vsh_cached_vectors=0;
 static unsigned long long g_vsh_upload_calls = 0, g_vsh_upload_vectors = 0;
+// Distillery experiment: all 192 vertex constants as one uniform block, written
+// straight into a persistently mapped ring and shared by every program. A
+// changed set costs one 3 KiB copy and one bind instead of a driver-validated
+// uniform upload per run, and a program switch needs no upload at all.
+bool Nv2aConstantRing() {   // off: no measured gain, and it invalidates existing shader caches
+    static const bool on = [] { char v[2] = {}; return GetEnvironmentVariableA("GH_CONSTANT_RING", v, sizeof v) == 1 && v[0] == '1'; }();
+    return on;
+}
+static void pgraph_stream_vertex_constants(PGRAPHState* pg) {
+    static const GLsizeiptr bytes = sizeof pg->vsh_constants, quarter = 8 << 20;   // 4 x 8 MiB
+    static uint8_t* ring = nullptr; static GLuint buffer = 0; static GLsizeiptr step = 0, offset = 0; static GLsync fence[4] = {};
+    if (ring && !memchr(pg->vsh_constants_dirty, 1, sizeof pg->vsh_constants_dirty)) return;
+    if (!ring) {
+        GLint align = 256; glGetIntegerv(GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT, &align);
+        step = (bytes + align - 1) / align * align;
+        const GLbitfield flags = GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT;
+        glGenBuffers(1, &buffer); glBindBuffer(GL_UNIFORM_BUFFER, buffer);
+        glBufferStorage(GL_UNIFORM_BUFFER, 4 * quarter, nullptr, flags);
+        ring = (uint8_t*)glMapBufferRange(GL_UNIFORM_BUFFER, 0, 4 * quarter, flags);
+        if (!ring) Nv2aGlUnknown("cannot map the vertex constant ring (GL %#x)", glGetError());
+        Nv2aGlLog("vertex constants: mapped ring, %d bytes per set", int(step));
+    }
+    int part = offset ? int((offset - 1) / quarter) : 0;   // an exact end still belongs to the quarter just filled
+    if (offset + step > (part + 1) * quarter) {   // leave this quarter; reuse the next once the GPU is done with it
+        const int next = (part + 1) & 3;
+        fence[part] = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+        if (fence[next]) {
+            for (;;) {
+                GLenum r = glClientWaitSync(fence[next], GL_SYNC_FLUSH_COMMANDS_BIT, 1000000000ull);
+                if (r == GL_ALREADY_SIGNALED || r == GL_CONDITION_SATISFIED) break;
+                if (r != GL_TIMEOUT_EXPIRED) Nv2aGlUnknown("constant ring fence wait failed (%#x)", r);
+            }
+            glDeleteSync(fence[next]); fence[next] = nullptr;
+        }
+        offset = next * quarter;
+    }
+    memcpy(ring + offset, pg->vsh_constants, bytes);
+    glBindBufferRange(GL_UNIFORM_BUFFER, 1, buffer, offset, bytes);
+    offset += step;
+    memset(pg->vsh_constants_dirty, 0, sizeof pg->vsh_constants_dirty);
+    ++g_vsh_upload_calls; g_vsh_upload_vectors += NV2A_VERTEXSHADER_CONSTANTS;
+}
 static void pgraph_upload_vertex_constants(PGRAPHState* pg, ShaderBinding* binding,
                                             bool binding_changed, bool scalar) {
+    if (binding->vsh_block) { pgraph_stream_vertex_constants(pg); return; }
     // c[] is one vec4 uniform array. Coalesce only adjacent dirty entries whose
     // queried GL locations are consecutive. Clean and inactive entries split
     // runs. Program switches inspect every active constant, but the per-program
@@ -4334,6 +4589,7 @@ static void pgraph_bind_shaders(PGRAPHState *pg)
 	state.psh.final_inputs_0 = pg->regs[NV_PGRAPH_COMBINESPECFOG0];
 	state.psh.final_inputs_1 = pg->regs[NV_PGRAPH_COMBINESPECFOG1];
 	state.psh.two_sided_lighting = (pg->regs[NV_PGRAPH_SETUPRASTER] & (1u << 24)) != 0;
+	state.psh.soft_shadow = (uint8_t)g_soft.role;
 	uint32_t control0 = pg->regs[NV_PGRAPH_CONTROL_0];
 
 	state.psh.alpha_test = control0
@@ -4558,7 +4814,7 @@ static void pgraph_bind_shaders(PGRAPHState *pg)
     bool binding_changed = Nv2aProgramChanged(old_binding, pg->shader_binding);
     if(!binding_changed && old_binding!=pg->shader_binding) ++g_program_alias_reuses;
 
-    if (binding_changed) glUseProgram(pg->shader_binding->gl_program);
+    if (binding_changed) { LongCall long_use("use effect", pg->shader_binding); glUseProgram(pg->shader_binding->gl_program); }
 
     /* Clipping regions */
     for (i = 0; i < state.psh.window_clip_count; i++) {
@@ -4666,6 +4922,9 @@ static void pgraph_update_surface_part(NV2AState *d, bool upload, bool color) {
         Surface *s = color ? &pg->surface_color : &pg->surface_zeta;
         GLuint bound = color ? pg->gl_color_buffer : pg->gl_zeta_buffer;
         if (upload && bound && !s->buffer_dirty && s->checked_epoch == g_nv2a_present_epoch) return;
+        // A visibility point (semaphore release, flip, blit) for a surface with no
+        // GPU drawing since its last one does nothing below either.
+        if (!upload && !s->draw_dirty) return;
     }
 
     unsigned int width, height;
@@ -4773,7 +5032,7 @@ static void pgraph_update_surface_part(NV2AState *d, bool upload, bool color) {
     uint64_t write_gen = surface->memory_gen;
     bool check_writes = surface->buffer_dirty || surface->checked_epoch != g_nv2a_present_epoch;
     if (check_writes) {
-        write_gen = Nv2aGlCurrentGeneration();
+        write_gen = Nv2aGlCurrentGeneration(dma.address + surface->offset, surface->pitch * height);
         surface->checked_epoch = g_nv2a_present_epoch;
     }
     if (color) {
@@ -4840,7 +5099,7 @@ static void pgraph_update_surface_part(NV2AState *d, bool upload, bool color) {
 
         if (!reuse) {
             static int logged = 0;
-            if (logged < 40 && g_nv2a_surface_uploads > 600) { ++logged;
+            if (false && logged < 60) { ++logged;
                 Nv2aGlLog("surface upload %s addr %#x %ux%u pitch %u fmt %#x swz %d buffer_dirty %d bound %d (%#x %ux%u) gen range %llu mem %llu",
                     color ? "colour" : "zeta", key_addr, width, height, surface->pitch, gl_internal_format, swizzle, surface->buffer_dirty,
                     surface->bound_valid, surface->bound_addr, surface->bound_w, surface->bound_h,
@@ -4854,8 +5113,32 @@ static void pgraph_update_surface_part(NV2AState *d, bool upload, bool color) {
         if (!reuse && color && pg->opengl_enabled && !g_owned_sync)
             inherit = Nv2aOwnedMatch(key_addr, surface->pitch * height, width, height, bytes_per_pixel, gl_format, gl_type, swizzle, surface->pitch);
         if (inherit && *gl_buffer && inherit == *gl_buffer) inherit = 0;   // the outgoing texture is retired (and completed) below
-        if (!reuse && !inherit) Nv2aOwnedFlushFor("surface-upload", key_addr, surface->pitch * height);
-        if (swizzle && !reuse && !inherit) {
+        // A full clear follows: drop the old memory's pending GPU data instead of downloading it, and skip the upload.
+        bool cleared = !reuse && !inherit && g_clear_covers[color ? 0 : 1] && pg->opengl_enabled && !g_owned_sync &&
+                       Nv2aOwnedDiscardForClear(key_addr, surface->pitch * height);
+        // Native port: the same memory pending as the other role (a colour buffer
+        // re-bound as Z24S8 depth or back; Boathouse/Lighthouse death effects).
+        // The packed bytes are identical, so the surface is converted on the GPU
+        // at render scale instead of a synchronous read-back and a 1x CPU upload.
+        GLuint alias = 0;
+        if (!reuse && !inherit && !cleared && pg->opengl_enabled && !g_owned_sync && !swizzle && bytes_per_pixel == 4 && !g_no_alias_convert) {
+            if (color && gl_format == GL_BGRA && gl_type == GL_UNSIGNED_INT_8_8_8_8_REV)
+                alias = Nv2aOwnedMatchDepth(key_addr, surface->pitch * height, width, height, surface->pitch);
+            else if (!color && gl_format == GL_DEPTH_STENCIL && gl_type == GL_UNSIGNED_INT_24_8)
+                alias = Nv2aOwnedMatch(key_addr, surface->pitch * height, width, height, 4, GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV, false, surface->pitch);
+            if (alias && *gl_buffer && alias == *gl_buffer) alias = 0;
+        }
+        if (!reuse && !inherit && !cleared && !alias) {   // diagnostics: what a real upload replaces
+            static int logged = 0;
+            if (logged < 80 && g_nv2a_surface_uploads >= 6) { ++logged;
+                char owners[400]; Nv2aOwnedDescribe(key_addr, surface->pitch * height, owners, sizeof owners);
+                Nv2aGlLog("surface upload %s addr %#x %ux%u pitch %u fmt %#x swz %d; clear %#x covers %d/%d rect %#x %#x; frame %llu; pending:%s",
+                    color ? "colour" : "zeta", key_addr, width, height, surface->pitch, gl_internal_format, swizzle,
+                    g_clear_covers[0] || g_clear_covers[1] || g_in_clear ? pg->clear_surface : 0, g_clear_covers[0], g_clear_covers[1],
+                    pg->regs[NV_PGRAPH_CLEARRECTX], pg->regs[NV_PGRAPH_CLEARRECTY], g_nv2a_present_epoch, owners); }
+        }
+        if (!reuse && !inherit && !cleared && !alias) Nv2aOwnedFlushFor("surface-upload", key_addr, surface->pitch * height);
+        if (swizzle && !reuse && !inherit && !cleared && !alias) {
             unswizzle_rect(data + surface->offset,
                            width, height,
                            buf,
@@ -4909,6 +5192,25 @@ static void pgraph_update_surface_part(NV2AState *d, bool upload, bool color) {
 				Nv2aOwnedMarkSuperseded(key_addr, surface->pitch * height, inherit);
 				write_gen = Nv2aGlRangeGeneration(key_addr, surface->pitch * height);
 				if (++g_surface_inherits % 2000 == 1) Nv2aGlLog("surface initialised on GPU from pending owned texture (%llu so far): %#x %ux%u", g_surface_inherits, key_addr, width, height);
+			} else if (alias) {
+				const unsigned sc = Nv2aGlRenderScale();
+				glGenTextures(1, gl_buffer);
+				Nv2aForeignBindTexture(GL_TEXTURE_2D, *gl_buffer);
+				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+				glTexImage2D(GL_TEXTURE_2D, 0, gl_internal_format, width * sc, height * sc, 0, gl_format, gl_type, nullptr);
+				if (color) Nv2aAliasDepthToColour(alias, *gl_buffer, width, height);
+				else Nv2aAliasColourToDepth(alias, *gl_buffer, width, height);
+				++g_nv2a_render_serial;
+				Nv2aOwnedMarkSuperseded(key_addr, surface->pitch * height, alias);
+				write_gen = Nv2aGlRangeGeneration(key_addr, surface->pitch * height);
+				++g_alias_conversions[color ? 0 : 1];
+			} else if (cleared) {
+				const unsigned sc = Nv2aGlRenderScale();
+				glGenTextures(1, gl_buffer);
+				Nv2aForeignBindTexture(GL_TEXTURE_2D, *gl_buffer);
+				glTexImage2D(GL_TEXTURE_2D, 0, gl_internal_format, width * sc, height * sc, 0, gl_format, gl_type, nullptr);
+				write_gen = Nv2aGlRangeGeneration(key_addr, surface->pitch * height);
+				++g_clear_skipped_uploads;
 			} else {
 			glGenTextures(1, gl_buffer);
 			Nv2aForeignBindTexture(GL_TEXTURE_2D, *gl_buffer);
@@ -4925,7 +5227,41 @@ static void pgraph_update_surface_part(NV2AState *d, bool upload, bool color) {
 			}
 
 			pgraph_check_gl_errors("pending before a surface upload");
-			Nv2aSurfaceImage(gl_internal_format, width, height, gl_format, gl_type, bytes_per_pixel, flipped_buf);
+			const bool compact_eligible = g_render_scale>1 && g_in_clear && !g_clear_covers[1] && !color && !swizzle &&
+			    gl_internal_format==GL_DEPTH24_STENCIL8 && gl_format==GL_DEPTH_STENCIL &&
+			    gl_type==GL_UNSIGNED_INT_24_8 && bytes_per_pixel==4;
+			const bool depth_profile = compact_eligible && Nv2aCompactDepthProfile();
+			LARGE_INTEGER begin{};
+			if (compact_eligible) ++g_compact_depth_eligible;
+            const bool depth_pace=compact_eligible && pace::Open();
+			if (depth_profile || depth_pace) QueryPerformanceCounter(&begin);
+			const bool compact = compact_eligible && Nv2aCompactDepthEnabled() && Nv2aGpuDepthSurfaceImage(width,height,flipped_buf);
+			if (!compact) Nv2aSurfaceImage(gl_internal_format, width, height, gl_format, gl_type, bytes_per_pixel, flipped_buf);
+            LARGE_INTEGER upload_end{};
+            if (depth_profile || depth_pace) QueryPerformanceCounter(&upload_end);
+            if (depth_pace && pace::InWindow(upload_end.QuadPart)) {
+                ++g_pace_eligible; g_pace_compact+=compact;
+                g_pace_depth_ticks+=upload_end.QuadPart-begin.QuadPart;
+            }
+			if (depth_profile) {
+			    const auto end=upload_end;
+			    static const double ticks_per_ms=[] {
+			        LARGE_INTEGER f{};
+			        if (!QueryPerformanceFrequency(&f) || f.QuadPart<=0) Nv2aGlUnknown("depth upload profile clock unavailable");
+			        return double(f.QuadPart)/1000.0;
+			    }();
+			    static unsigned count=0, hits=0;
+			    static unsigned long long first=0;
+			    static double sum=0,peak=0;
+			    const double ms=double(end.QuadPart-begin.QuadPart)/ticks_per_ms;
+			    if (!count) first=g_nv2a_present_epoch;
+			    ++count; hits+=compact; sum+=ms; peak=std::max(peak,ms);
+			    if (count==16) {
+			        Nv2aGlLog("RC3 Z24S8 upload: epoch %llu-%llu n %u compact %u image wall mean %.3f peak %.3f ms",
+			            first,g_nv2a_present_epoch,count,hits,sum/count,peak);
+			        count=hits=0; sum=peak=0;
+			    }
+			}
 			GLenum upload_error = glGetError();
 			if (upload_error != GL_NO_ERROR) {
 				GLint pbo = 0, row = 0, align = 0, active = 0;
@@ -4996,7 +5332,7 @@ static void pgraph_update_surface_part(NV2AState *d, bool upload, bool color) {
 			g_owned_register_surface_gen = surface->memory_gen;
 			surface->memory_gen = Nv2aOwnedRegister(dma.address + surface->offset, surface->pitch * height, width, height, surface->pitch,
 			                                        bytes_per_pixel, gl_format, gl_type, swizzle, *gl_buffer);
-            if (color && !swizzle && bytes_per_pixel == 4) Nv2aRememberScanout(*gl_buffer, dma.address + surface->offset, width, height, surface->pitch, surface->memory_gen);
+            if (color && !swizzle && bytes_per_pixel == 4) Nv2aRememberScanout(*gl_buffer, dma.address + surface->offset, width, height, surface->pitch, surface->memory_gen,g_nv2a_render_serial);
 			surface->draw_dirty = false;
 			surface->write_enabled_cache = false;
 			if (swizzle) g_free(buf);
@@ -5041,7 +5377,7 @@ static void pgraph_update_surface_part(NV2AState *d, bool upload, bool color) {
         surface->write_enabled_cache = false;
         // Our own download is now in guest memory: stamp it and match it.
         surface->memory_gen = Nv2aGlHarvestRange(dma.address + surface->offset, surface->pitch * height);
-        if (color && !swizzle && bytes_per_pixel == 4) Nv2aRememberScanout(*gl_buffer, dma.address + surface->offset, width, height, surface->pitch, surface->memory_gen);
+        if (color && !swizzle && bytes_per_pixel == 4) Nv2aRememberScanout(*gl_buffer, dma.address + surface->offset, width, height, surface->pitch, surface->memory_gen,g_nv2a_render_serial);
 
 #ifdef DEBUG_NV2A
         uint8_t *out = data + surface->offset + 64;
@@ -5073,6 +5409,7 @@ static void pgraph_update_surface(NV2AState *d, bool upload,
 		return;
 	}
 
+    if (!upload) AoBeforeRelease(pg);
     pg->surface_shape.z_format = GET_MASK(pg->regs[NV_PGRAPH_SETUPRASTER],
                                           NV_PGRAPH_SETUPRASTER_Z_FORMAT);
 
@@ -5554,7 +5891,7 @@ static void pgraph_bind_textures(NV2AState *d)
                 }
                 binding = (TextureBinding*)g_malloc(sizeof(TextureBinding));
                 binding->param_valid = false;
-                binding->gl_target = GL_TEXTURE_2D; binding->refcnt = 1;   // the direct list's reference
+                binding->gl_target = GL_TEXTURE_2D; binding->hd_bytes = 0; binding->refcnt = 1;   // the direct list's reference
                 binding->scale = Nv2aGlRenderScale();   // keeps the surface's render resolution
                 glGenTextures(1, &binding->gl_texture);
                 Nv2aForeignBindTexture(GL_TEXTURE_2D, binding->gl_texture);
@@ -5565,20 +5902,28 @@ static void pgraph_bind_textures(NV2AState *d)
                 direct.push_back({state, addr, binding, ++direct_clock});
             }
             if (owner_depth) Nv2aOwnedCopyDepthAsColor(owner_texture, binding->gl_texture, width, height, f.gl_internal_format);
-            else Nv2aOwnedCopyFlipped(owner_texture, binding->gl_texture, width, height);
+            else if (!SoftCopyKept(owner_texture, binding->gl_texture, addr, binding->scale, width, height)) Nv2aOwnedCopyFlipped(owner_texture, binding->gl_texture, width, height);
             ++g_direct_texture_copies;
             binding->refcnt++;       // pg->texture_binding[i]'s reference
         } else {
-            struct CachedTexture { TextureShape shape; uint8_t* data; uint8_t* palette; size_t length, palette_bytes; TextureBinding* binding; uint64_t gen, audit_hash, verify_hash; unsigned long long verify_epoch; };
+            struct CachedTexture { TextureShape shape; uint8_t* data; uint8_t* palette; size_t length, palette_bytes; TextureBinding* binding; uint64_t gen, audit_hash, verify_hash; unsigned long long verify_epoch; DWORD last_use; };
             static std::unordered_map<uint64_t, std::vector<CachedTexture>> cache;
             static size_t cached_count = 0;
             size_t palette_bytes = (color_format == NV097_SET_TEXTURE_FORMAT_COLOR_SZ_I8_A8R8G8B8) ? palette_length * 4 : 0;
-            uint64_t now = Nv2aGlCurrentGeneration();
+            uint64_t now = Nv2aGlCurrentGeneration((uint32_t)(texture_data - d->vram_ptr), (uint32_t)length);
+            if (palette_bytes) now = Nv2aGlCurrentGeneration((uint32_t)(palette_data - d->vram_ptr), (uint32_t)palette_bytes);
             uint64_t data_gen = std::max(Nv2aGlRangeGeneration((uint32_t)(texture_data - d->vram_ptr), (uint32_t)length),
                                          palette_bytes ? Nv2aGlRangeGeneration((uint32_t)(palette_data - d->vram_ptr), (uint32_t)palette_bytes) : 0);
             struct { TextureShape s; uint8_t* t; uint8_t* p; } keyrec; memset(&keyrec, 0, sizeof keyrec);
             keyrec.s = state; keyrec.t = texture_data; keyrec.p = palette_bytes ? palette_data : nullptr;
             uint64_t key = fnv_hash((const uint8_t*)&keyrec, sizeof keyrec);
+            static unsigned reload = 0;
+            if (reload != g_texture_reload) {   // HD textures were switched on or off
+                reload = g_texture_reload;
+                for (auto& bucket : cache) for (auto& c : bucket.second) texture_binding_destroy(c.binding);
+                cache.clear(); cached_count = 0;
+            }
+            Nv2aTextureSweep(cache, cached_count, d->vram_ptr);
             CachedTexture* found = nullptr;
             for (auto& c : cache[key])
                 if (!memcmp(&c.shape, &state, sizeof state) && c.data == texture_data && c.palette == keyrec.p && c.length == length) found = &c;
@@ -5586,9 +5931,13 @@ static void pgraph_bind_textures(NV2AState *d)
             uint64_t audit_hash = audit ? fnv_hash(texture_data, length) ^ (palette_bytes ? fnv_hash(palette_data, palette_bytes) : 0) : 0;
             bool stale = audit && found && data_gen <= found->gen && audit_hash != found->audit_hash;
             if (stale) Nv2aGlLog("texture cache stale: addr %#x fmt %#x %ux%u bytes %zu gen %llu <= %llu frame %llu", unsigned(texture_data-d->vram_ptr), color_format, width, height, length, data_gen, found->gen, g_nv2a_present_epoch);
-            auto content_hash = [&]() { return Nv2aFastHash(texture_data, length) ^ (palette_bytes ? Nv2aFastHash(palette_data, palette_bytes) * 31 : 0); };
+            // A room's textures arrive together and were all checked again in the same frame, 3-5 ms
+            // every 90 frames. Each now comes up to a third earlier than that, never later.
+            static const bool together = getenv("GH_VERIFY_TOGETHER") != nullptr;
+            const unsigned long long checked = g_nv2a_present_epoch - (together ? 0 : std::min<unsigned long long>(g_nv2a_present_epoch, (key ^ key >> 32) % (kTextureVerifyFrames / 3)));
+            auto content_hash = [&]() { SlowScope slow(kSlowVerify); return Nv2aFastHash(texture_data, length) ^ (palette_bytes ? Nv2aFastHash(palette_data, palette_bytes) * 31 : 0); };
             if (!stale && found && data_gen <= found->gen && Nv2aTextureVerifyEnabled() && g_nv2a_present_epoch - found->verify_epoch >= kTextureVerifyFrames) {
-                found->verify_epoch = g_nv2a_present_epoch;
+                found->verify_epoch = checked;
                 if (content_hash() != found->verify_hash) {
                     stale = true;
                     static unsigned long long healed = 0;
@@ -5598,22 +5947,26 @@ static void pgraph_bind_textures(NV2AState *d)
                 }
             }
             if (found && data_gen <= found->gen && !stale) {
-                binding = found->binding;
+                binding = found->binding; found->last_use = GetTickCount();
             } else {
                 if (cached_count > 4096) {
                     for (auto& bucket : cache) for (auto& c : bucket.second) texture_binding_destroy(c.binding);
                     cache.clear(); cached_count = 0; found = nullptr;
                 }
-                binding = generate_texture(state, texture_data, palette_data);
+                { SlowScope slow(kSlowParams); binding = generate_texture(state, texture_data, palette_data); }
+                Nv2aTextureDump(state, binding, texture_data, palette_bytes ? palette_data : nullptr, palette_bytes);
+                g_slow_bytes += length; Nv2aTextureReplaceRequest(state, binding, texture_data, palette_bytes ? palette_data : nullptr, palette_bytes);
                 // generate_texture's initial reference belongs to the cache
                 uint64_t vh = Nv2aTextureVerifyEnabled() ? content_hash() : 0;
-                if (found) { texture_binding_destroy(found->binding); found->binding = binding; found->gen = now; found->audit_hash = audit_hash; found->verify_hash = vh; found->verify_epoch = g_nv2a_present_epoch; }
-                else { cache[key].push_back({state, texture_data, keyrec.p, length, palette_bytes, binding, now, audit_hash, vh, g_nv2a_present_epoch}); ++cached_count; }
+                if (found) { texture_binding_destroy(found->binding); found->binding = binding; found->gen = now; found->audit_hash = audit_hash; found->verify_hash = vh; found->verify_epoch = checked; found->last_use = GetTickCount(); }
+                else { cache[key].push_back({state, texture_data, keyrec.p, length, palette_bytes, binding, now, audit_hash, vh, checked, GetTickCount()}); ++cached_count; }
             }
             binding->refcnt++;       // pg->texture_binding[i]'s reference
         }
 #endif
 
+        if (Nv2aSmoothTextures()) Nv2aTextureRefill(); else if (g_texrep_ready.load(std::memory_order_relaxed)) { SlowScope slow(kSlowRefill); Nv2aTextureReplacePoll(); }   // native port: decoded HD replacements refill their textures
+        Nv2aTextureDumpPoll();      // native port: finished dump read-backs go to the PNG writer
         Nv2aBindTextureUnit(i, binding->gl_target, binding->gl_texture);
 
 
@@ -5746,6 +6099,22 @@ static void pgraph_get_surface_dimensions(PGRAPHState *pg,
     }
 }
 
+// GH_VERTEX_AUDIT=1: a second copy of what the vertex mirror was given, compared
+// with memory at every draw. Pages that differ were written after their last
+// check: expected now and then while the title prepares later draws, so the
+// counts are kept for the old and the new checking (GH_AB=harvest) alike.
+static unsigned long long g_vertex_audit[2][2] = {};   // [arm][pages compared, pages different]
+static void Nv2aVertexAudit(const uint8_t* ram, uint32_t lo, uint32_t hi, bool given) {
+	static const bool on = [] { char v[2] = {}; return GetEnvironmentVariableA("GH_VERTEX_AUDIT", v, sizeof v) == 1 && v[0] == '1'; }();
+	if (!on) return;
+	static uint8_t* copy = nullptr; static std::vector<bool> have(0x4000);
+	if (!copy) { copy = (uint8_t*)VirtualAlloc(nullptr, 0x04000000u, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE); if (!copy) Nv2aGlUnknown("vertex audit: no memory"); }
+	for (uint32_t p = lo; p < hi; p += 0x1000) {
+		if (given) { memcpy(copy + p, ram + p, 0x1000); have[p >> 12] = true; continue; }
+		if (!have[p >> 12]) continue;
+		auto& n = g_vertex_audit[g_ab_arm]; ++n[0]; if (memcmp(copy + p, ram + p, 0x1000)) ++n[1];
+	}
+}
 static void pgraph_update_memory_buffer(NV2AState *d, hwaddr addr, hwaddr size,
                                         bool f)
 {
@@ -5754,6 +6123,16 @@ static void pgraph_update_memory_buffer(NV2AState *d, hwaddr addr, hwaddr size,
 
 	hwaddr end = TARGET_PAGE_ALIGN(addr + size);
 	addr &= TARGET_PAGE_MASK;
+	// Distillery: attributes of one buffer, and most successive draws, ask about
+	// the same pages. Nothing can have changed for a range already checked in
+	// this span at this write generation (a deferred surface registered over it
+	// would have raised the generation). GH_RC3_VERTEX_CHECK=1 checks every time.
+	struct Checked { hwaddr lo, hi; uint64_t epoch, gen; unsigned reset; };
+	static Checked checked[8]; static unsigned next_checked = 0;
+	static const bool every_time = [] { char v[2] = {}; return GetEnvironmentVariableA("GH_RC3_VERTEX_CHECK", v, sizeof v) == 1 && v[0] == '1'; }();
+	if (!f && !every_time && !Nv2aHarvestWhole())
+		for (const Checked& c : checked)
+			if (addr >= c.lo && end <= c.hi && c.epoch == g_texture_fetch_epoch && c.gen == Nv2aGlWriteGeneration() && c.reset == g_vertex_mirror_reset) { ++g_vertex_check_skips; Nv2aVertexAudit(d->vram_ptr, (uint32_t)addr, (uint32_t)end, false); return; }
 	Nv2aOwnedFlushFor("vertex-memory", (uint32_t)addr, (uint32_t)(end - addr));
 
 	assert(end <= d->vram_size);
@@ -5768,14 +6147,15 @@ static void pgraph_update_memory_buffer(NV2AState *d, hwaddr addr, hwaddr size,
 			if (run == end) run = page;
 			copied_gen[page >> 12] = Nv2aGlRangeGeneration((uint32_t)page, TARGET_PAGE_SIZE);
 		} else if (run != end) {
-			glBufferSubData(GL_ARRAY_BUFFER, run, page - run, d->vram_ptr + run);
+			{ SlowScope slow(kSlowVertex); glBufferSubData(GL_ARRAY_BUFFER, run, page - run, d->vram_ptr + run); }
+			Nv2aVertexAudit(d->vram_ptr, (uint32_t)run, (uint32_t)page, true);
 			g_vertex_mirror_stats[0]++; g_vertex_mirror_stats[1] += page - run;
 			run = end;
 		}
 	}
 
-//		auto error = glGetError();
-//		assert(error == GL_NO_ERROR);
+	Nv2aVertexAudit(d->vram_ptr, (uint32_t)addr, (uint32_t)end, false);
+	checked[next_checked++ & 7] = {addr, end, g_texture_fetch_epoch, Nv2aGlWriteGeneration(), g_vertex_mirror_reset};
 }
 
 static void pgraph_bind_vertex_attributes(NV2AState *d,
@@ -6062,21 +6442,21 @@ static int upload_gl_texture(GLenum gl_target,
 		uint8_t *unswizzled = NULL;
         if (f.encoding == swizzled) { // TODO : Verify this works correctly
             unswizzled = (uint8_t*)g_malloc(s.height * s.pitch);
-            unswizzle_rect(texture_data, s.width, s.height,
-                            unswizzled, s.pitch, f.bytes_per_pixel);
+            { SlowScope slow(kSlowUnswizzle); unswizzle_rect(texture_data, s.width, s.height,
+                            unswizzled, s.pitch, f.bytes_per_pixel); }
         }
-        uint8_t *converted = convert_texture_data(s.color_format, unswizzled ? unswizzled : texture_data,
+        uint8_t *converted; { SlowScope slow(kSlowConvert); converted = convert_texture_data(s.color_format, unswizzled ? unswizzled : texture_data,
                                                   palette_data,
                                                   s.width, s.height, 1,
-                                                  s.pitch, 0);
+                                                  s.pitch, 0); }
 
         resulting_format = converted ? converted_format : s.color_format;
         ColorFormatInfo cf = kelvin_color_format_map[resulting_format];
         if (converted) glPixelStorei(GL_UNPACK_ROW_LENGTH,s.width); // converted rows are tightly packed
-        glTexImage2D(gl_target, 0, cf.gl_internal_format,
+        { SlowScope slow(kSlowUpload); glTexImage2D(gl_target, 0, cf.gl_internal_format,
                      s.width, s.height, 0,
                      cf.gl_format, cf.gl_type,
-                     converted ? converted : unswizzled ? unswizzled : texture_data);
+                     converted ? converted : unswizzled ? unswizzled : texture_data); }
 
         if (converted) {
           g_free(converted);
@@ -6121,9 +6501,11 @@ static int upload_gl_texture(GLenum gl_target,
                 }
 
                 const unsigned int storage_bytes = ((width + 3) / 4) * ((height + 3) / 4) * block_size;
-                glCompressedTexImage2D(gl_target, level, f.gl_internal_format,
-                                       width, height, 0, storage_bytes, texture_data);
-                GLenum error = glGetError();
+                { SlowScope slow(kSlowUpload); glCompressedTexImage2D(gl_target, level, f.gl_internal_format,
+                                       width, height, 0, storage_bytes, texture_data); }
+                // Reading errors waits for the driver. They stay recorded, and the check at
+                // every 64th flip still stops on them.
+                GLenum error = GL_NO_ERROR; if (!Nv2aSmoothTextures() || Nv2aGlDebugChecks()) { SlowScope slow(kSlowUpload); error = glGetError(); }
                 if (error != GL_NO_ERROR)
                     Nv2aGlUnknown("compressed texture upload error %#x: format %#x level %u %ux%u (%u bytes)",
                         error, f.gl_internal_format, level, width, height, storage_bytes);
@@ -6137,21 +6519,21 @@ static int upload_gl_texture(GLenum gl_target,
                 uint8_t *unswizzled = NULL;
                 if (f.encoding == swizzled) {
                     unswizzled = (uint8_t*)g_malloc(height * pitch);
-                    unswizzle_rect(texture_data, width, height,
-                                   unswizzled, pitch, f.bytes_per_pixel);
+                    { SlowScope slow(kSlowUnswizzle); unswizzle_rect(texture_data, width, height,
+                                   unswizzled, pitch, f.bytes_per_pixel); }
                 }
 
-                uint8_t *converted = convert_texture_data(s.color_format, unswizzled ? unswizzled : texture_data,
+                uint8_t *converted; { SlowScope slow(kSlowConvert); converted = convert_texture_data(s.color_format, unswizzled ? unswizzled : texture_data,
                                                           palette_data,
                                                           width, height, 1,
-                                                          pitch, 0);
+                                                          pitch, 0); }
 
                 resulting_format = converted ? converted_format : s.color_format;
                 ColorFormatInfo cf = kelvin_color_format_map[resulting_format];
-                glTexImage2D(gl_target, level, cf.gl_internal_format,
+                { SlowScope slow(kSlowUpload); glTexImage2D(gl_target, level, cf.gl_internal_format,
                              width, height, 0,
                              cf.gl_format, cf.gl_type,
-                             converted ? converted : unswizzled ? unswizzled : texture_data);
+                             converted ? converted : unswizzled ? unswizzled : texture_data); }
 
                 if (converted) {
                     g_free(converted);
@@ -6181,20 +6563,20 @@ static int upload_gl_texture(GLenum gl_target,
             uint8_t *unswizzled = NULL;
             if (f.encoding == swizzled) {
                 unswizzled = (uint8_t*)g_malloc(slice_pitch * depth);
-                unswizzle_box(texture_data, width, height, depth, unswizzled,
-                               row_pitch, slice_pitch, f.bytes_per_pixel);
+                { SlowScope slow(kSlowUnswizzle); unswizzle_box(texture_data, width, height, depth, unswizzled,
+                               row_pitch, slice_pitch, f.bytes_per_pixel); }
             }
-            uint8_t *converted = convert_texture_data(s.color_format, unswizzled ? unswizzled : texture_data,
+            uint8_t *converted; { SlowScope slow(kSlowConvert); converted = convert_texture_data(s.color_format, unswizzled ? unswizzled : texture_data,
                                                       palette_data,
                                                       width, height, depth,
-                                                      row_pitch, slice_pitch);
+                                                      row_pitch, slice_pitch); }
 
             resulting_format = converted ? converted_format : s.color_format;
             ColorFormatInfo cf = kelvin_color_format_map[resulting_format];
-            glTexImage3D(gl_target, level, cf.gl_internal_format,
+            { SlowScope slow(kSlowUpload); glTexImage3D(gl_target, level, cf.gl_internal_format,
                          width, height, depth, 0,
                          cf.gl_format, cf.gl_type,
-                         converted ? converted : unswizzled ? unswizzled : texture_data);
+                         converted ? converted : unswizzled ? unswizzled : texture_data); }
 
             if (converted) {
                 g_free(converted);
@@ -6228,7 +6610,13 @@ static TextureBinding* generate_texture(const TextureShape s,
 
     /* Create a new opengl texture */
     GLuint gl_texture;
-    glGenTextures(1, &gl_texture);
+    {   // Asking for a name waits for the driver's queue, once per new texture.
+        // Ask for many at a time instead; unused names cost nothing.
+        SlowScope slow(kSlowNames);
+        static GLuint names[1024]; static unsigned left = 0;
+        if (!Nv2aSmoothTextures()) glGenTextures(1, &gl_texture);
+        else { if (!left) { glGenTextures(1024, names); left = 1024; } gl_texture = names[--left]; }
+    }
 
     GLenum gl_target;
     if (s.cubemap) {
@@ -6313,7 +6701,7 @@ static TextureBinding* generate_texture(const TextureShape s,
     ret->param_valid = false;
     ret->gl_target = gl_target;
     ret->gl_texture = gl_texture;
-    ret->refcnt = 1;
+    ret->refcnt = 1; ret->hd_bytes = 0;
     ret->scale = 1;
     return ret;
 }
@@ -6358,6 +6746,7 @@ static void texture_binding_destroy(gpointer data)
     binding->refcnt--;
     if (binding->refcnt == 0) {
         Nv2aForeignDeleteTextures(1, &binding->gl_texture);
+        g_texrep_live_bytes -= binding->hd_bytes;
         g_free(binding);
     }
 }

@@ -1,5 +1,5 @@
 // DMA-object routines adapted from Cxbx-Reloaded nv2a.cpp.
-// Modified for this native port, 2026-10-14 through 2026-10-19; see docs/PORT-PROVENANCE.md.
+// Modified for this native port, 2026-10-14 through 2026-12-30; see docs/PORT-PROVENANCE.md.
 // This is an open source non-commercial project. Dear PVS-Studio, please check it.
 // PVS-Studio Static Code Analyzer for C, C++ and C#: http://www.viva64.com
 // ******************************************************************
@@ -45,6 +45,7 @@
 #include <intrin.h>
 #include <algorithm>
 #include "nv2a_int.h"
+#include "../live_settings.hpp"
 
 NV2AState g_nv2a_gl_state;
 
@@ -170,6 +171,24 @@ bool glo_check_extension(const char* name) {
 }
 #include "anisotropy.inc"
 #include "surface_owner.inc"
+static bool PresentWritePicture(const PresentPicture& p) {
+    if (FAILED(CoInitializeEx(nullptr, COINIT_MULTITHREADED))) return false;
+    bool ok = false; IWICImagingFactory* wic = nullptr;
+    if (SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic)))) { ok = Nv2aWritePng(wic, TexDumpJob{p.path, p.w, p.h, p.bgra}); wic->Release(); }
+    CoUninitialize(); return ok;
+}
+// Between two frames: settings changed in the F10 menu that the cached state of
+// the texture units depends on. The effects look for themselves.
+extern "C" void Nv2aGlLiveSettings() {
+    if (!live::touched.load(std::memory_order_relaxed)) return;
+    static const unsigned start_filter = g_anisotropy; static bool hd = Nv2aHdTextures();
+    bool changed = false;
+    const unsigned filter = std::max(1u, std::min(g_anisotropy_most, unsigned(live::Now(live::Aniso, start_filter))));
+    if (filter != g_anisotropy) { g_anisotropy = filter; changed = true; }
+    const bool want = Nv2aHdTextures();
+    if (want != hd) { hd = want; ++g_texture_reload; changed = true; Nv2aGlLog("texture replacement: switched %s", hd ? "on" : "off"); }
+    if (changed) for (auto& unit : g_resolved_units) unit.valid = false;
+}
 extern "C" void Nv2aGlReapFences() { Nv2aOwnedReapFences(); }
 extern "C" unsigned long long g_nv2a_prof[32] = {};
 extern "C" bool g_nv2a_profile_enabled = false;
@@ -335,6 +354,7 @@ extern "C" void Nv2aGlTransformConstants(uint32_t subchannel, uint32_t method, c
     unsigned slot = (method >> 2) & 0x7FF;
         if(g_nv2a_profile_enabled) { g_method_cycles[slot] += __rdtsc() - t0; g_method_counts[slot] += count; }
 }
+extern "C" unsigned long long g_harvest_block_calls;
 extern "C" unsigned long long g_harvest_all_calls, g_harvest_span, g_harvest_tex, g_harvest_vtx_invalidate;
 extern "C" unsigned long long g_barrier_causes[130];
 extern "C" void Nv2aGlFrameTimelineLog();
@@ -361,6 +381,10 @@ static void Nv2aGlLogMethodProfile() {
     if(g_nv2a_profile_enabled) Nv2aGlLog("method profile (%.2f Gcycles):%s", total / 1e9, line);
     Nv2aGlLog("vertex mirror: %llu uploads, %llu KiB total", g_vertex_mirror_stats[0], g_vertex_mirror_stats[1] >> 10);
     { Nv2aGlLog("full harvests: %llu total (PUT spans %llu, texture spans %llu, vertex-cache invalidations %llu)", g_harvest_all_calls, g_harvest_span, g_harvest_tex, g_harvest_vtx_invalidate);
+      Nv2aGlLog("HD texture hand-overs: %llu, mean %.3f ms, worst %.2f ms; texture checks, worst frame %.2f ms", g_texrep_uploads, g_texrep_uploads ? g_texrep_ms / g_texrep_uploads : 0.0, g_texrep_worst, g_slow_verify_worst); g_texrep_worst = 0; g_slow_verify_worst = 0;
+      if (g_vertex_audit[0][0]) Nv2aGlLog("vertex audit: new %llu pages, %llu different; old %llu pages, %llu different", g_vertex_audit[0][0], g_vertex_audit[0][1], g_vertex_audit[1][0], g_vertex_audit[1][1]);
+      Nv2aGlLog("block harvests: %llu; vertex checks skipped %llu", g_harvest_block_calls, g_vertex_check_skips);
+      if (g_nv2a_profile_enabled) for (auto& k : g_nops) if (k.n) Nv2aGlLog("software method %#x (%#x, %#x): %llu", k.kind, k.a, k.b, k.n);
       char b[600]; int n = 0; b[0] = 0;
       for (int i = 0; i < 130 && n < 560; ++i) if (g_barrier_causes[i])
           n += snprintf(b + n, sizeof b - n, " %s%#x:%llu", i == 128 ? "kelvin-other" : i == 129 ? "other-class" : "", i < 128 ? i << 2 : 0, g_barrier_causes[i]);
@@ -369,14 +393,18 @@ static void Nv2aGlLogMethodProfile() {
       Nv2aGlLog("gpu timestamps: %llu frames, flip-to-flip %.1f ms average", dn, dn ? (g_gpu_frame_ns - last_ns) / 1e6 / dn : 0.0);
       last_ns = g_gpu_frame_ns; last_n = g_gpu_frames; }
     Nv2aGlFrameTimelineLog();
+    if (g_compact_depth_eligible != 0)
+        Nv2aGlLog("RC3 Z24S8 totals: %llu eligible, %llu compact, %llu failed/reverted",
+            g_compact_depth_eligible,g_gpu_depth_uploads,g_gpu_depth_upload_fallbacks);
     Nv2aGlLog("state cache: attributes %llu calls / %llu skips, uniforms %llu calls / %llu skips; legacy state %u", g_attrib_calls, g_attrib_skips, g_uniform_calls, g_uniform_skips, Nv2aLegacyState());
-    Nv2aGlLog("depth color copies: %llu total, %llu shader; legacy depth %u",g_depth_color_copies,g_depth_compute_copies,Nv2aLegacyDepthCopy());
+    Nv2aGlLog("depth color copies: %llu total, %llu shader; legacy depth %u",g_depth_color_copies,g_depth_compute_copies,Nv2aLegacyDepthCopy()); extern unsigned long long g_clear_skipped_uploads; Nv2aGlLog("full clears: %llu surface uploads skipped, %llu pending records dropped",g_clear_skipped_uploads,g_clear_discards); Nv2aGlLog("surface aliasing: %llu depth->colour, %llu colour->depth GPU conversions",g_alias_conversions[0],g_alias_conversions[1]);
     Nv2aGlLog("fixed state groups: %llu submitted, %llu skipped; legacy fixed %u",g_fixed_group_calls,g_fixed_group_skips,Nv2aLegacyFixedState());
     Nv2aGlLog("vertex constant cache: %llu vectors skipped; legacy constants %u",g_vsh_cached_vectors,Nv2aLegacyConstants());
     Nv2aGlLog("shader program aliases: %llu redundant rebinds/full uploads skipped",g_program_alias_reuses);
     Nv2aGlLog("vertex constants: %llu calls, %llu vectors; legacy draws %u", g_vsh_upload_calls, g_vsh_upload_vectors, Nv2aLegacyDraws());
-    Nv2aGlLog("visibility points: %llu (refreshed %llu, kept their fence %llu), %u pending; fences created %llu, shared %llu",
-              g_owned_stats[0], g_owned_stats[1], g_owned_refresh_kept, g_owned_count.load(), g_owned_fences_created, g_owned_fences_shared);
+    Nv2aGlLog("visibility points: %llu (refreshed %llu, kept their sequence %llu), %u pending; sequence numbers %llu, shared %llu; fences placed on request %llu (%llu waits); completed %llu on GPU thread, %llu by download thread, %llu faults",
+              g_owned_stats[0], g_owned_stats[1], g_owned_refresh_kept, g_owned_count.load(), g_owned_fences_created, g_owned_fences_shared,
+              g_owned_fences_placed, g_owned_fence_waits, g_owned_stats[2], g_owned_stats[3], g_owned_stats[4]);
 }
 // Download dirty render surfaces to RAM (before the display or the title reads them).
 extern "C" void Nv2aGlFlushSurfaces() {

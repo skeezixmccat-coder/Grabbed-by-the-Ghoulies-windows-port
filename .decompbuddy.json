@@ -1,0 +1,6 @@
+{
+  "title": "Ghoulies Remastered",
+  "description": "An unofficial Windows version of Grabbed by the Ghoulies (Xbox, 2003), running from your own disc image. Up to 12x resolution and 240 FPS, widescreen, HD textures made on your own PC, ambient occlusion, soft shadows, optional ray tracing, 5.1 and 3D headphone sound, photo mode and first person. No game files included.",
+  "art": "docs/images/launcher.jpg",
+  "install_notes": "You need a disc image (.iso) of the USA release (English, French, German, Spanish, Italian). Extract the whole ZIP to a folder you can write to, open Ghoulies.exe, choose your disc image, answer three questions and press Play. The first start prepares the game's effects and takes longer. Needs 64-bit Windows and a graphics driver with OpenGL 4.5. Tested on Windows 11 with an NVIDIA RTX 5070 Ti only; AMD and Intel graphics are untested. Saves stay in the game's own folder."
+}

@@ -1,4 +1,4 @@
-// Modified for the Ghoulies native Windows preview, 2026-10-14 through 2026-10-19.
+// Modified for the Ghoulies native Windows port, 2026-10-14 through 2026-12-30.
 // Port integration, validation and rendering changes: see docs/PORT-PROVENANCE.md.
 // Source : https://github.com/xqemu/xqemu/blob/master/hw/xbox/nv2a_int.h
 /*
@@ -201,6 +201,7 @@ typedef struct TextureBinding {
 	// Native port: sampler parameters last applied to this texture object.
 	uint32_t param_key[8];
 	bool param_valid;
+	size_t hd_bytes; // native port: size of the HD image in this texture, 0 without one
 	unsigned scale; // native port: GL size / guest size (render-scaled surface copies)
 } TextureBinding;
 

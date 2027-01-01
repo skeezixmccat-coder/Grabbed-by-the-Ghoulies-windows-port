@@ -34,6 +34,11 @@ inline void qemu_mutex_unlock(QemuMutex* m) { LeaveCriticalSection(&m->cs); }
 inline void qemu_cond_init(QemuCond* c) { InitializeConditionVariable(&c->cv); }
 inline void qemu_cond_destroy(QemuCond*) {}
 inline void qemu_cond_wait(QemuCond* c, QemuMutex* m) { SleepConditionVariableCS(&c->cv, &m->cs, INFINITE); }
+// GPU-thread waits on guest progress (interrupt service, FIFO access, flip):
+// wake every 2 ms to place a fence a waiting download may need; callers loop
+// on their condition, so an early return is an ordinary spurious wake-up.
+extern "C" void Nv2aOwnedServiceFences();
+inline void qemu_cond_wait_gpu(QemuCond* c, QemuMutex* m) { if (!SleepConditionVariableCS(&c->cv, &m->cs, 2)) Nv2aOwnedServiceFences(); }
 inline void qemu_cond_signal(QemuCond* c) { WakeConditionVariable(&c->cv); }
 inline void qemu_cond_broadcast(QemuCond* c) { WakeAllConditionVariable(&c->cv); }
 

@@ -1,0 +1,82 @@
+# Ghoulies Remastered 1.0.7
+
+An unofficial Windows version of the Xbox game *Grabbed by the Ghoulies* (2003). It runs the original game code from your own disc image, with its own Windows graphics, sound and input behind it.
+
+**You need your own copy of the game.** Nothing from the game is included. This is a free fan project, not made, approved or supported by Rare or Microsoft.
+
+## What you need
+
+- 64-bit Windows 10 or 11
+- A graphics card whose driver supports OpenGL 4.5
+- A disc image (`.iso`) of the **USA** release, English / French / German / Spanish / Italian. Full disc images and game-partition images both work. The launcher checks it and will not start with another version.
+- A controller Windows knows as an Xbox controller, or keyboard and mouse
+
+Tested on one PC only: Windows 11 with an NVIDIA GeForce RTX 5070 Ti. **AMD and Intel graphics and Windows 10 have not been tested.** Reports are welcome.
+
+## Start
+
+1. Extract the **whole** ZIP to a folder you can write to, not Program Files.
+2. Open **Ghoulies.exe**. The programs are not signed, so Windows may show "Windows protected your PC". If the ZIP came from the project's own page, choose **More info**, then **Run anyway**.
+3. Choose your disc image. It is only read, never changed. The launcher makes its own pictures from it, which takes a few seconds.
+4. Answer three questions (look, ray tracing, controller or keyboard) and press **Play**.
+
+The first start prepares every effect in the game so that play does not stutter later. It shows its progress and takes about half a minute on a fast PC, longer on others. It happens again after a graphics driver update, and when ray tracing is first used.
+
+## HD textures (optional)
+
+Launcher > **Advanced** > **Make HD textures** reads the game's textures from your disc image and enlarges them with your graphics card. It makes about 12,000 pictures (1.6 GB) in `textures\replace`. You can stop and carry on at any time. The result is made from the game's own art: keep it to yourself.
+
+## Controls
+
+| | Controller | Keyboard |
+|---|---|---|
+| Walk | Left stick | W A S D |
+| Attack in a direction | Right stick | Arrow keys |
+| Grab, open, continue | A | Space |
+| Drop a weapon | B | Backspace |
+| Turn the camera | Triggers | Z / C |
+| Pause | Start (Menu) | Enter |
+| When the game shows X / Y | X / Y | E / Q |
+| When it shows White / Black | LB / RB | R / V |
+| When it shows Back | View | Tab |
+| When it shows the D-pad | D-pad | T F G H |
+
+These are the keys to begin with. Launcher > **Controls** > **Change keys** gives every action another key or a mouse button. The game itself keeps showing controller buttons. The keys below, the F10 menu and photo mode cannot be changed.
+
+| Key | |
+|---|---|
+| F10, or both sticks pressed in | Settings while you play. "Keep these settings" remembers them. |
+| F2 | Photo mode: stop the scene and fly the camera. Start films with the camera locked in place. |
+| F3 | First person, just for fun. Look with the mouse, or hold X / Y (E / Q, unless you changed them) to look down / up, both for level. |
+| F9 | Screenshot at the full rendered size (from 2x), in `screenshots` |
+| F8 | Frame rate display |
+| F11 or Alt+Enter | Full screen |
+
+## What it adds
+
+- Rendering from 1x to 12x the original resolution, 16:9 or the original 4:3
+- Frame rates from 30 to 240; Automatic follows your screen
+- Anti-aliasing (SMAA, FXAA), texture filtering, bloom, contrast, sharpening
+- Ambient occlusion, soft shadows, bounced colour
+- Optional ray-traced shadows and bounced light. Bounced light costs the most of all settings, the same at 5% as at 100%.
+- Field of view, photo mode, first person
+- Stereo, 5.1 or 3D headphones, with the rooms' own echo
+- All five languages of the disc
+
+"Original look" in the first questions turns the additions off.
+
+## Your files
+
+Everything stays in this folder. Saves are in `native-storage`, settings in `launcher-settings.json`. To move to a newer version, extract it to a new folder and copy those two, plus `textures` if you made HD textures. To remove the game, delete the folder.
+
+Do not share `launcher-art`, `textures`, `native-storage\launcher-cache` or the `shader-` files in `build\native`: they are made from your disc.
+
+## If something goes wrong
+
+- **The game stops:** the launcher shows the reason. Advanced > **Open logs** opens the folder; `report.txt` in the newest one is what a bug report needs, with your graphics card, the chapter and the room.
+- **The picture flickers or stays black:** turn off **Direct GPU presenter** on the Advanced page.
+- **Slow:** turn off ray-traced bounce first, then lower the render resolution.
+- **A file is missing:** extract the whole ZIP again and check whether your antivirus removed something.
+- Never attach disc images, saves, textures or the files named above to a report.
+
+See `KNOWN_ISSUES.md` for limits and `THIRD_PARTY.md` for credits and licences. The complete source is in the separate source ZIP of the same version.

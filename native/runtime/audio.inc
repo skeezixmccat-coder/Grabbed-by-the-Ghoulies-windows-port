@@ -8,7 +8,11 @@
 // Entry points not yet implemented stop the run by name.
 // Semantics reference: Cxbx-Reloaded HLE DirectSound (GPL-2.0, read only).
 #include <xaudio2.h>
+#include <mmdeviceapi.h>
+#include <audioclient.h>
+#include <xaudio2fx.h>
 #include <xapobase.h>
+#include <hrtfapoapi.h>
 #include <cmath>
 #pragma comment(lib, "xapobase.lib")
 void SetXboxEventHandle(uint32_t handle);
@@ -37,6 +41,84 @@ uint32_t __stdcall ExQueryPoolBlockSize(uint32_t p, uint32_t* quota) {
 // ---- Audio engine ----
 IXAudio2* g_xaudio = nullptr;
 IXAudio2MasteringVoice* g_master = nullptr;
+// ---- Speakers (GH_SPEAKERS) ----
+// 2 or unset: stereo. 6: 5.1. 0: 5.1 when Windows says the current output has
+// six channels or more, else stereo. The title itself mixes 5.1: told of a
+// surround console (XC_AUDIO), DirectSound's own 3D code spreads each source over
+// front, rear and centre. The order here is front L R, centre, bass, rear L R.
+constexpr uint32_t kXboxSurround = 0x00010002;   // surround, with Dolby Digital
+unsigned OutputDeviceChannels() {
+    unsigned n = 0; CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    IMMDeviceEnumerator* all = nullptr; IMMDevice* device = nullptr; IAudioClient* client = nullptr; WAVEFORMATEX* mix = nullptr;
+    if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&all))) &&
+        SUCCEEDED(all->GetDefaultAudioEndpoint(eRender, eConsole, &device)) &&
+        SUCCEEDED(device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(&client))) &&
+        SUCCEEDED(client->GetMixFormat(&mix))) n = mix->nChannels;
+    if (mix) CoTaskMemFree(mix);
+    if (client) client->Release(); if (device) device->Release(); if (all) all->Release();
+    return n;
+}
+// ---- Room reverb ----
+// The title gives every room twelve numbers in the I3DL2 form and sends sounds to
+// the console's reverb through mix bin 10. That reverb is a program for the sound
+// chip; XAudio2's own, which takes the same numbers, stands in for it. In both the
+// room's level is part of the effect (console: 0x1ceb3c adds Room to Reflections
+// and Reverb), so a send carries only the sound's own level. Close, not identical.
+// GH_LEGACY_REVERB=1: none, as before. GH_REVERB: 0 to 100, how much of it.
+IXAudio2SubmixVoice* g_reverb = nullptr;
+std::atomic<int> g_reverb_percent{100};
+// Measured with single clicks (lab tools/revtest): echo times and delays as asked,
+// loudness from 300 to 3000 Hz right in 5.1 and 2 dB low in stereo; hence 1.25.
+unsigned SpeakerChannels();
+void ApplyReverbLevel(int percent) { g_reverb_percent.store(percent); if (g_reverb) g_reverb->SetVolume(percent / 100.0f * (SpeakerChannels() == 6 ? 1.0f : 1.25f)); }
+unsigned SpeakerChannels() {
+    static const unsigned channels = [] {
+        char v[8] = {}; const DWORD n = GetEnvironmentVariableA("GH_SPEAKERS", v, sizeof v);
+        if (!n || !strcmp(v, "2")) return 2u;
+        if (!strcmp(v, "6")) { Log("speakers: 5.1 asked for; the output has %u channels", OutputDeviceChannels()); return 6u; }
+        if (!strcmp(v, "3")) return 2u;   // headphones, see below
+        if (strcmp(v, "0")) Stop(246, "GH_SPEAKERS must be 0, 2, 3 or 6");
+        const unsigned has = OutputDeviceChannels(); Log("speakers: the output has %u channels, so %s", has, has >= 6 ? "5.1" : "stereo");
+        return has >= 6 ? 6u : 2u;
+    }();
+    return channels;
+}
+// ---- Headphones (GH_SPEAKERS=3) ----
+// Every sound the title places in the room goes through Windows' own headphone
+// effect (hrtfapo.dll, Windows 10 1607 and later) at the direction the title's 3D
+// code worked out: the console's sound chip had filters for the same purpose. The
+// title keeps charge of loudness; music, voices without a place and the room's echo
+// stay as in stereo. Without the effect: stereo. It needs blocks of 1024 samples.
+struct Ear { IXAudio2SubmixVoice* voice = nullptr; IXAPOHrtfParameters* where = nullptr; };
+using MakeHrtf = HRESULT(__stdcall*)(const HrtfApoInit*, IXAPO**);
+std::vector<Ear*> g_spare_ears;          // under g_ds_lock
+unsigned g_ears = 0, g_ears_used = 0, g_ears_most = 0;
+std::atomic<bool> g_headphones_on{true}, g_headphones_changed{false};   // F10 menu
+MakeHrtf HeadphoneMaker() {
+    static const MakeHrtf make = [] {
+        char v[8] = {}; GetEnvironmentVariableA("GH_SPEAKERS", v, sizeof v);
+        if (strcmp(v, "3")) return MakeHrtf(nullptr);
+        HMODULE m = getenv("GH_NO_HRTF") ? nullptr : LoadLibraryExW(L"hrtfapo.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        const auto f = m ? reinterpret_cast<MakeHrtf>(GetProcAddress(m, "CreateHrtfApo")) : nullptr;
+        IXAPO* one = nullptr; HrtfApoInit init{}; const HRESULT hr = f ? f(&init, &one) : E_NOTIMPL; if (one) one->Release();
+        if (FAILED(hr)) { Log("speakers: 3D headphones asked for, but this Windows lacks the effect (%#lx); stereo instead", static_cast<unsigned long>(hr)); return MakeHrtf(nullptr); }
+        Log("speakers: 3D headphones"); return f;
+    }();
+    return make;
+}
+bool HeadphoneMode() { return HeadphoneMaker() != nullptr; }
+void ApplyHeadphones(bool on) { if (g_headphones_on.exchange(on) != on) g_headphones_changed.store(true); }
+// The title's angles take x / z * 45 degrees for the arc tangent, up to 4 degrees off.
+float TrueAngle(float a) {
+    float b = std::min(fabsf(a), 180.0f); const bool back = b > 90; if (back) b = 180 - b;
+    b = b <= 45 ? atanf(b / 45) : 1.5707963f - atanf((90 - b) / 45);
+    return copysignf(back ? 3.1415927f - b : b, a);
+}
+// The player's volume (GH_VOLUME, F10 menu). Squared, as loudness is heard; 100 leaves the sound alone.
+std::atomic<int> g_volume_percent{[] { char v[8] = {}; const DWORD n = GetEnvironmentVariableA("GH_VOLUME", v, sizeof v);
+    const int x = n && n < sizeof v ? atoi(v) : 100; return x < 0 || x > 100 ? 100 : x; }()};
+float VolumeGain() { const float x = g_volume_percent.load() / 100.0f; return x * x; }
+void ApplyVolume(int percent) { g_volume_percent.store(percent); if (g_master) g_master->SetVolume(VolumeGain()); }
 uint8_t* g_dsound_object = nullptr;   // CDirectSound identity; its interface is object+8
 
 extern "C" [[noreturn]] void __cdecl ReportUnimplementedDsound(const uint32_t* frame) {
@@ -82,6 +164,7 @@ struct DsVoice {
     IXAudio2SubmixVoice* submix = nullptr;
     uint32_t flags = 0;
     DsVoice* output = nullptr;
+    Ear* ear = nullptr; bool has_direction = false;   // headphones
     bool use_3d_voice_data = false;
     uint64_t stat_plays = 0, stat_packets = 0;   // diagnostics
     // 3D voice data as Set3DVoiceData stores it (original 0x1c5e64): +0 dirty
@@ -91,6 +174,10 @@ struct DsVoice {
     int32_t volume = 0, headroom = 0, pitch_override = 0; bool pitch_set = false;
     uint32_t frequency = 0;              // 0: format rate
     std::vector<MixBinPair> mixbins;
+    // What a voice routed into a MIXIN buffer plays besides that. SetOutputBuffer
+    // (original 0x1c755e) replaces its bins with the buffer's input; bins set later
+    // (0x1c7493) come on top. The title uses it for bass (3) and reverb (10).
+    std::vector<MixBinPair> beside;
     // buffers
     uint32_t data = 0, bytes = 0;        // title memory
     std::vector<uint8_t> owned;          // DirectSound-allocated buffer memory (Lock)
@@ -126,6 +213,7 @@ static void ResetStreamEnvelope(DsVoice* v) {
 }
 #include "dsound_device.inc"
 int32_t g_mixbin_headroom[8] = {};
+const bool g_audio_routed_no3d = getenv("GH_AUDIO_ROUTED_NO3D") != nullptr;
 
 DsVoice* DsFind(uint32_t object, const char* caller) {
     auto f = g_ds_objects.find(object);
@@ -278,6 +366,110 @@ static void TraceAudioRoute(DsVoice* v, const char* reason) {
     }
 }
 
+// Left and right. The console plays a positioned voice through a filter per ear,
+// chosen by the 3D code's angles (degrees, voice3d 10 and 11; right is positive).
+// Not those filters but their effect on loudness: a smooth law with the same total
+// at every angle and up to 9.5 dB between the sides, about what the title's own
+// table (0x1d0eb8) has at most. Front and back come as volumes of their own.
+// GH_LEGACY_PAN=1: no difference between the sides, as before.
+void SidePower(const DsVoice* v, float (&side)[2]) {
+    side[0] = side[1] = 1;
+    static const bool legacy = getenv("GH_LEGACY_PAN") != nullptr;
+    if (legacy || !v->use_3d_voice_data || !v->has_3d_data) return;
+    float across, up; memcpy(&across, &v->voice3d[10], 4); memcpy(&up, &v->voice3d[11], 4);
+    if (!(fabsf(across) <= 360 && fabsf(up) <= 360)) return;
+    const float p = 0.8f * sinf(across * 0.017453293f) * cosf(up * 0.017453293f);
+    side[0] = 1 - p; side[1] = 1 + p;
+}
+// One gain per speaker and source channel. Bins that end up in the same speaker
+// carry parts of one source and combine by power, not amplitude: adding
+// amplitudes made positional ambiences (fires) up to ~3 dB too loud.
+// Stereo: 0/4/6/8 left, 1/5/7/9 right, 2 centre (both, -3 dB), no bass.
+// 5.1: 0/6 and 1/7 front, 2 centre, 3 bass, 4/8 and 5/9 rear.
+// Effect sends (10 and up: reverb) are not mixed.
+std::vector<float> SpeakerMatrix(const DsVoice* v, const std::vector<MixBinPair>& bins, uint32_t ch, unsigned speakers, bool silent) {
+    static const bool solo = getenv("GH_REVERB_SOLO") != nullptr; if (solo) silent = true;   // diagnostic: the reverb by itself
+    std::vector<float> matrix(ch * speakers, 0.0f); float side[2]; SidePower(v, side);
+    for (size_t k = 0; k < bins.size(); ++k) {
+        const uint32_t b = bins[k].bin, src = ch == 1 ? 0 : static_cast<uint32_t>(k % ch);
+        if (b > 9 || silent) continue;
+        const float a = DbToAmp(DsBinVolume(v, b, bins[k].volume)); const float power = a * a;
+        if (b == 3) { if (speakers == 6) matrix[3 * ch + src] += power; }
+        else if (b == 2) { if (speakers == 6) matrix[2 * ch + src] += power; else { matrix[src] += 0.5f * power; matrix[ch + src] += 0.5f * power; } }
+        else { const bool rear = b == 4 || b == 5 || b >= 8; matrix[((speakers == 6 && rear ? 4 : 0) + (b & 1)) * ch + src] += power * side[b & 1]; }
+    }
+    for (float& m : matrix) m = std::sqrt(m);
+    return matrix;
+}
+void LogSoundWork() {
+    XAUDIO2_PERFORMANCE_DATA d{}; if (g_xaudio) g_xaudio->GetPerformanceData(&d);
+    Log("sound: headphone places %u, %u in use, at most %u; output delay %u samples, glitches %u, sound work %.1f%% of a core", g_ears, g_ears_used, g_ears_most, d.CurrentLatencyInSamples, d.GlitchesSinceEngineStarted, d.TotalCyclesSinceLastQuery ? 100.0 * d.AudioCyclesSinceLastQuery / d.TotalCyclesSinceLastQuery : 0);
+}
+bool Placed(const DsVoice* v) { return v->ear && v->use_3d_voice_data && v->has_direction && g_headphones_on.load(); }
+Ear* TakeEar() {
+    EnterCriticalSection(&g_ds_lock);
+    Ear* e = nullptr;
+    if (!g_spare_ears.empty()) { e = g_spare_ears.back(); g_spare_ears.pop_back(); }
+    else {
+        HrtfDistanceDecay level{CustomDecay, 0, HRTF_MIN_GAIN_LIMIT, 1, FLT_MAX}; HrtfApoInit init{&level, nullptr}; IXAPO* effect = nullptr;
+        HRESULT hr = HeadphoneMaker()(&init, &effect); e = new Ear;
+        if (SUCCEEDED(hr)) hr = effect->QueryInterface(__uuidof(IXAPOHrtfParameters), reinterpret_cast<void**>(&e->where));
+        if (SUCCEEDED(hr)) hr = e->where->SetEnvironment(Outdoors);   // no room of its own: the title has rooms
+        if (SUCCEEDED(hr)) hr = e->where->SetSourceGain(0);           // dB
+        if (SUCCEEDED(hr)) { XAUDIO2_EFFECT_DESCRIPTOR d{effect, TRUE, 2}; XAUDIO2_EFFECT_CHAIN chain{1, &d}; hr = g_xaudio->CreateSubmixVoice(&e->voice, 1, 48000, 0, 5, nullptr, &chain); }
+        if (effect) effect->Release();
+        if (FAILED(hr)) Stop(268, "headphone effect failed (%#lx)", static_cast<unsigned long>(hr));
+        ++g_ears;
+    }
+    g_ears_most = std::max(g_ears_most, ++g_ears_used);
+    LeaveCriticalSection(&g_ds_lock);
+    return e;
+}
+void ReturnEar(DsVoice* v) {   // once nothing plays into it
+    if (!v->ear) return;
+    EnterCriticalSection(&g_ds_lock); g_spare_ears.push_back(v->ear); v->ear = nullptr; --g_ears_used; LeaveCriticalSection(&g_ds_lock);
+}
+// Loudness: all of the title's bins together, by power, as stereo has it; the bass
+// bin is left out there, too. The effect passes a sound from the front at 0 dB over
+// both ears together, one from behind 1 dB lower (lab tools/hrtftest).
+void ApplyEar(const DsVoice* v, IXAudio2Voice* xv, const std::vector<MixBinPair>& bins, bool silent) {
+    const bool placed = Placed(v); float power = 0;
+    static const bool solo = getenv("GH_REVERB_SOLO") != nullptr;
+    if (placed && !silent && !solo) for (const auto& b : bins) if (b.bin <= 9 && b.bin != 3) { const float a = DbToAmp(DsBinVolume(v, b.bin, b.volume)); power += a * a; }
+    if (placed) {
+        float across, up; memcpy(&across, &v->voice3d[10], 4); memcpy(&up, &v->voice3d[11], 4);
+        if (fabsf(across) <= 360 && fabsf(up) <= 360) {
+            across = TrueAngle(across); up = TrueAngle(up);
+            const HrtfPosition p{sinf(across) * cosf(up), sinf(up), -cosf(across) * cosf(up)};   // right, up, behind
+            v->ear->where->SetSourcePosition(&p);
+        }
+    }
+    const float gain = std::sqrt(power);
+    if (FAILED(xv->SetOutputMatrix(v->ear->voice, 1, 1, &gain))) Stop(268, "audio routing matrix to the headphone effect failed");
+}
+// In 5.1 a routed voice also reaches the speakers directly (see "beside").
+void RouteVoice(DsVoice* v) {
+    XAUDIO2_SEND_DESCRIPTOR to[4] = {}; UINT32 n = 0;
+    if (v->output) to[n++].pOutputVoice = v->output->submix;
+    if (!v->output || SpeakerChannels() == 6) to[n++].pOutputVoice = g_master;
+    if (g_reverb) to[n++].pOutputVoice = g_reverb;
+    // Both ways from the start, one of them silent: changing the route of a voice that plays could be heard.
+    if (!v->output && !v->ear && (v->flags & 0x400010u) && (v->kind == DsVoice::Submix || v->format.nChannels == 1) && HeadphoneMode()) v->ear = TakeEar();
+    if (!v->output && v->ear) to[n++].pOutputVoice = v->ear->voice;
+    XAUDIO2_VOICE_SENDS sends{n, to};
+    IXAudio2Voice* xv = v->kind == DsVoice::Submix ? static_cast<IXAudio2Voice*>(v->submix) : static_cast<IXAudio2Voice*>(v->voice);
+    if (FAILED(xv->SetOutputVoices(&sends))) Stop(268, "audio routing failed");
+}
+void SendToReverb(const DsVoice* v, IXAudio2Voice* xv, const std::vector<MixBinPair>& bins, uint32_t ch, bool silent) {
+    if (!g_reverb) return;
+    std::vector<float> matrix(ch * 2, 0.0f);
+    for (size_t k = 0; k < bins.size(); ++k) if (bins[k].bin == 10 && !silent) {
+        const uint32_t src = ch == 1 ? 0 : static_cast<uint32_t>(k % ch); const float a = DbToAmp(DsBinVolume(v, 10, bins[k].volume));
+        matrix[src] = std::max(matrix[src], a); matrix[ch + src] = matrix[src];
+    }
+    if (FAILED(xv->SetOutputMatrix(g_reverb, ch, 2, matrix.data()))) Stop(268, "audio routing matrix to the reverb failed");
+}
+
 void ApplyVoiceParameters(DsVoice* v) {
     IXAudio2Voice* xv = v->kind == DsVoice::Submix ? static_cast<IXAudio2Voice*>(v->submix) : static_cast<IXAudio2Voice*>(v->voice);
     if (!xv) return;
@@ -313,31 +505,26 @@ void ApplyVoiceParameters(DsVoice* v) {
         }
     }
     if (v->output) {
-        // Routed into a MIXIN buffer's single input: every channel at the voice volume.
-        std::vector<float> matrix(ch, amp);
+        // Routed into a MIXIN buffer's single input (an FX-send bin, >= 11):
+        // every channel at that bin's hardware volume. The original volume
+        // calculation (0x1cbdc1, see DsBinVolume) includes the voice's own 3D
+        // distance/cone component for FX-send bins, so a positioned source keeps
+        // its 3D attenuation through the MIXIN. Playing it at the bare voice
+        // volume made distant ambiences (the Basement hum, B03) loud everywhere.
+        float routed = silent ? 0.0f : DbToAmp(DsBinVolume(v, 11, 0));
+        if (g_audio_routed_no3d) routed = amp;   // A/B diagnostics only (GH_AUDIO_ROUTED_NO3D=1)
+        std::vector<float> matrix(ch, routed);
         if (FAILED(xv->SetOutputMatrix(v->output->submix, ch, 1, matrix.data()))) Stop(268, "audio routing matrix to MIXIN failed");
+        if (SpeakerChannels() == 6 && FAILED(xv->SetOutputMatrix(g_master, ch, 6, SpeakerMatrix(v, v->beside, ch, 6, silent).data()))) Stop(268, "audio routing matrix beside MIXIN failed");
+        SendToReverb(v, xv, v->beside, ch, silent);
         if(trace) TraceAudioRoute(v,"parameters");
         return;
     }
-    // Mix bins to stereo: 0/4/6/8 left, 1/5/7/9 right, 2 centre (both, -3 dB); LFE and effect sends are not mixed.
-    // The bins of one side carry one source split across front/back speakers
-    // (3D panning distributes power), so they combine by power, not amplitude:
-    // adding amplitudes made positional ambiences (fires) up to ~3 dB too loud.
-    std::vector<float> matrix(ch * 2, 0.0f);
     std::vector<MixBinPair> bins = v->mixbins;
     if (bins.empty()) bins = {{0, 0}, {1, 0}};
-    for (size_t k = 0; k < bins.size(); ++k) {
-        uint32_t src = ch == 1 ? 0 : static_cast<uint32_t>(k % ch);
-        float a = silent ? 0.0f : DbToAmp(DsBinVolume(v, bins[k].bin, bins[k].volume));
-        uint32_t b = bins[k].bin;
-        if (b == 0 || b == 4 || b == 6 || b == 8) matrix[0 * ch + src] += a * a;
-        else if (b == 1 || b == 5 || b == 7 || b == 9) matrix[1 * ch + src] += a * a;
-        else if (b == 2) { matrix[0 * ch + src] += 0.5f * a * a; matrix[1 * ch + src] += 0.5f * a * a; }
-    }
-    for (float& m : matrix) m = std::sqrt(m);
-    XAUDIO2_VOICE_DETAILS md{}; g_master->GetVoiceDetails(&md);
-    if (md.InputChannels == 2) { if (FAILED(xv->SetOutputMatrix(g_master, ch, 2, matrix.data()))) Stop(268, "audio routing matrix to master failed"); }
-    else xv->SetVolume(amp);
+    if (FAILED(xv->SetOutputMatrix(g_master, ch, SpeakerChannels(), SpeakerMatrix(v, bins, ch, SpeakerChannels(), silent || Placed(v)).data()))) Stop(268, "audio routing matrix to master failed");
+    if (v->ear) ApplyEar(v, xv, bins, silent);
+    SendToReverb(v, xv, bins, ch, silent);
     if(trace) TraceAudioRoute(v,"parameters");
 }
 
@@ -349,10 +536,9 @@ void CreateSourceVoice(DsVoice* v, IXAudio2VoiceCallback* callback) {
     if (IsAdpcm(f)) { f.wFormatTag = WAVE_FORMAT_PCM; f.wBitsPerSample = 16; f.nBlockAlign = static_cast<WORD>(2 * f.nChannels); f.nAvgBytesPerSec = f.nSamplesPerSec * f.nBlockAlign; f.cbSize = 0; }
     else if (f.wFormatTag != WAVE_FORMAT_PCM) Stop(249, "DirectSound format tag %#x not provided", f.wFormatTag);
     else f.cbSize = 0;
-    XAUDIO2_SEND_DESCRIPTOR send{0, v->output ? static_cast<IXAudio2Voice*>(v->output->submix) : static_cast<IXAudio2Voice*>(g_master)};
-    XAUDIO2_VOICE_SENDS sends{1, &send};
-    HRESULT hr = g_xaudio->CreateSourceVoice(&v->voice, &f, 0, XAUDIO2_MAX_FREQ_RATIO, callback, &sends);
+    HRESULT hr = g_xaudio->CreateSourceVoice(&v->voice, &f, 0, XAUDIO2_MAX_FREQ_RATIO, callback);
     if (FAILED(hr)) Stop(250, "XAudio2 source voice failed (%#lx; %u ch, %u Hz, %u bit)", static_cast<unsigned long>(hr), f.nChannels, f.nSamplesPerSec, f.wBitsPerSample);
+    if (v->output || g_reverb || HeadphoneMode()) RouteVoice(v);
     ApplyVoiceParameters(v);
 }
 
@@ -488,24 +674,31 @@ void DsoundWork() {
     std::vector<PacketTraceEnd> trace;
     EnterCriticalSection(&g_ds_lock);done.swap(g_completed_packets);trace.swap(g_packet_trace_ends);LeaveCriticalSection(&g_ds_lock);
     for(const auto& t:trace)Log("audio packet end: id %llu tick %llu obj %08x buffer %08x size %u start %llu cancelled %d",t.id,t.end,t.object,t.buffer,t.size,t.start,t.cancelled);
+    if(rateprobe::enabled && !done.empty())rateprobe::audioDone.fetch_add(done.size(),std::memory_order_relaxed);
     for(const auto& d:done){++g_completed_total;CompletePacketValues(d.callback,d.context,d.info,0,d.info.max_size);}
 }
 
 // ---- Evidence capture of the mixed output ----
-// A pass-through effect on the mastering voice copies the final stereo float
+// A pass-through effect on the mastering voice copies the final float
 // mix into a buffer; a writer thread appends it to <evidence>/audio-mix.wav and
 // keeps the RIFF sizes current, so the file is valid even when a STOP ends the
 // process. Capped at 120 s. Private evidence for verification; it changes
 // nothing that is played.
 CRITICAL_SECTION g_capture_lock;
 std::vector<float> g_capture_pending;
-uint64_t g_capture_frames = 0;
+uint64_t g_capture_frames = 0;   // samples for every speaker count as one
 bool g_capture_recording = true;
 constexpr uint64_t kCaptureMaxFrames = 120ull * 48000;
 
 class __declspec(uuid("7b1d1f3e-2c4a-4f61-9a55-3c0e8d6b4a21")) CaptureXapo : public CXAPOBase {
     static XAPO_REGISTRATION_PROPERTIES s_props;
     UINT32 channels_ = 2;
+    // The title sends its bass channel sounds of every pitch; the console's Dolby
+    // encoder keeps what is below 120 Hz. Two second-order low passes, 24 dB an octave.
+    struct Low { float b0, a1, a2, x1 = 0, x2 = 0, y1 = 0, y2 = 0;
+        explicit Low(float q) { const float w = 6.2831853f * 120 / 48000, al = sinf(w) / (2 * q), c = cosf(w), a0 = 1 + al; b0 = (1 - c) / 2 / a0; a1 = -2 * c / a0; a2 = (1 - al) / a0; }
+        float Next(float x) { const float y = b0 * (x + 2 * x1 + x2) - a1 * y1 - a2 * y2; x2 = x1; x1 = x; y2 = y1; y1 = fabsf(y) < 1e-15f ? 0 : y; return y1; }
+    } low1_{0.5412f}, low2_{1.3066f};
 public:
     CaptureXapo() : CXAPOBase(&s_props) {}
     STDMETHOD(LockForProcess)(UINT32 in_count, const XAPO_LOCKFORPROCESS_BUFFER_PARAMETERS* in, UINT32 out_count, const XAPO_LOCKFORPROCESS_BUFFER_PARAMETERS* out) override {
@@ -514,6 +707,10 @@ public:
     }
     STDMETHOD_(void, Process)(UINT32, const XAPO_PROCESS_BUFFER_PARAMETERS* in, UINT32, XAPO_PROCESS_BUFFER_PARAMETERS* out, BOOL) override {
         UINT32 frames = in[0].ValidFrameCount;
+        if (channels_ == 6 && in[0].BufferFlags == XAPO_BUFFER_VALID) {   // in place
+            float* bass = static_cast<float*>(in[0].pBuffer) + 3;
+            for (UINT32 i = 0; i < frames; ++i, bass += 6) *bass = low2_.Next(low1_.Next(*bass));
+        }
         // Only this title's mastering mix can release the first-view gate.
         // Check outside the capture-size limit so interactive runs remain valid.
         if (!g_authentic_audio_active.load() && in[0].BufferFlags==XAPO_BUFFER_VALID) {
@@ -523,10 +720,10 @@ public:
         }
         if (g_capture_recording) {
         EnterCriticalSection(&g_capture_lock);
-        if (channels_ == 2 && g_capture_frames + g_capture_pending.size() / 2 < kCaptureMaxFrames) {
+        if (g_capture_frames + g_capture_pending.size() / channels_ < kCaptureMaxFrames) {
             const float* src = static_cast<const float*>(in[0].pBuffer);
-            if (in[0].BufferFlags == XAPO_BUFFER_VALID) g_capture_pending.insert(g_capture_pending.end(), src, src + frames * 2);
-            else g_capture_pending.insert(g_capture_pending.end(), static_cast<size_t>(frames) * 2, 0.0f);
+            if (in[0].BufferFlags == XAPO_BUFFER_VALID) g_capture_pending.insert(g_capture_pending.end(), src, src + size_t(frames) * channels_);
+            else g_capture_pending.insert(g_capture_pending.end(), static_cast<size_t>(frames) * channels_, 0.0f);
         }
         LeaveCriticalSection(&g_capture_lock);
         }
@@ -545,8 +742,8 @@ DWORD WINAPI CaptureWriter(void*) {
     auto header = [&](uint32_t data_bytes) {
         uint8_t h[44] = {'R','I','F','F'}; uint32_t v;
         v = 36 + data_bytes; memcpy(h + 4, &v, 4); memcpy(h + 8, "WAVEfmt ", 8);
-        v = 16; memcpy(h + 16, &v, 4); uint16_t tag = 3, ch = 2; memcpy(h + 20, &tag, 2); memcpy(h + 22, &ch, 2);
-        v = 48000; memcpy(h + 24, &v, 4); v = 48000 * 8; memcpy(h + 28, &v, 4); uint16_t align = 8, bits = 32; memcpy(h + 32, &align, 2); memcpy(h + 34, &bits, 2);
+        v = 16; memcpy(h + 16, &v, 4); uint16_t tag = 3, ch = uint16_t(SpeakerChannels()); memcpy(h + 20, &tag, 2); memcpy(h + 22, &ch, 2);
+        v = 48000; memcpy(h + 24, &v, 4); v = 48000 * 4 * ch; memcpy(h + 28, &v, 4); uint16_t align = uint16_t(4 * ch), bits = 32; memcpy(h + 32, &align, 2); memcpy(h + 34, &bits, 2);
         memcpy(h + 36, "data", 4); memcpy(h + 40, &data_bytes, 4);
         fseek(f, 0, SEEK_SET); fwrite(h, 1, 44, f); fseek(f, 0, SEEK_END);
     };
@@ -557,8 +754,8 @@ DWORD WINAPI CaptureWriter(void*) {
         EnterCriticalSection(&g_capture_lock); chunk.swap(g_capture_pending); LeaveCriticalSection(&g_capture_lock);
         if (chunk.empty()) continue;
         fwrite(chunk.data(), sizeof(float), chunk.size(), f);
-        g_capture_frames += chunk.size() / 2;
-        header(static_cast<uint32_t>(g_capture_frames * 8));
+        g_capture_frames += chunk.size() / SpeakerChannels();
+        header(static_cast<uint32_t>(g_capture_frames * 4 * SpeakerChannels()));
         fflush(f);
     }
 }
@@ -573,7 +770,7 @@ void StartCapture() {
     g_capture_recording=!n;
     InitializeCriticalSection(&g_capture_lock);
     auto* xapo = new CaptureXapo();
-    XAUDIO2_EFFECT_DESCRIPTOR d{static_cast<IXAPO*>(xapo), TRUE, 2};
+    XAUDIO2_EFFECT_DESCRIPTOR d{static_cast<IXAPO*>(xapo), TRUE, SpeakerChannels()};
     XAUDIO2_EFFECT_CHAIN chain{1, &d};
     HRESULT hr = g_master->SetEffectChain(&chain);
     xapo->Release();
@@ -585,19 +782,48 @@ void StartCapture() {
     Log("audio: capturing the mixed output to audio-mix.wav (evidence only, max 120 s)");
 }
 
+void SetRoom(const XAUDIO2FX_REVERB_I3DL2_PARAMETERS& room) {
+    XAUDIO2FX_REVERB_I3DL2_PARAMETERS r = room; r.DecayHFRatio = std::clamp(r.DecayHFRatio, 0.1f, 2.0f);
+    XAUDIO2FX_REVERB_PARAMETERS p{}; ReverbConvertI3DL2ToNative(&r, &p, FALSE);
+    p.RoomFilterMain = std::clamp(p.RoomFilterMain, -100.0f, 0.0f); p.RoomFilterHF = std::clamp(p.RoomFilterHF, -100.0f, 0.0f);
+    p.RoomFilterFreq = std::clamp(p.RoomFilterFreq, 20.0f, 20000.0f);
+    p.ReflectionsGain = std::clamp(p.ReflectionsGain, -100.0f, 20.0f); p.ReverbGain = std::clamp(p.ReverbGain, -100.0f, 20.0f);
+    p.DecayTime = std::max(p.DecayTime, 0.1f); p.Density = std::clamp(p.Density, 0.0f, 100.0f);
+    const HRESULT hr = g_reverb->SetEffectParameters(0, &p, sizeof p);
+    if (FAILED(hr)) Stop(268, "room reverb settings refused (%#lx)", static_cast<unsigned long>(hr));
+}
+
 // ---- CDirectSound ----
 int32_t __stdcall DsDirectSoundCreate(uint32_t guid, uint32_t* out, uint32_t outer) {
     if (outer) Stop(244, "DirectSoundCreate with aggregation");
     if (!g_xaudio) {
         HRESULT co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-        HRESULT hr = XAudio2Create(&g_xaudio, 0, XAUDIO2_DEFAULT_PROCESSOR);
+        HRESULT hr = XAudio2Create(&g_xaudio, HeadphoneMode() ? XAUDIO2_1024_QUANTUM : 0, XAUDIO2_DEFAULT_PROCESSOR);
         if (FAILED(hr)) Stop(245, "XAudio2Create failed (%#lx, CoInitializeEx %#lx)", static_cast<unsigned long>(hr), static_cast<unsigned long>(co));
-        hr = g_xaudio->CreateMasteringVoice(&g_master, 2, 48000);
+        hr = g_xaudio->CreateMasteringVoice(&g_master, SpeakerChannels(), 48000);
         if (FAILED(hr)) Stop(246, "XAudio2 mastering voice failed (%#lx)", static_cast<unsigned long>(hr));
+        if (g_volume_percent.load() != 100) g_master->SetVolume(VolumeGain());
         InitializeCriticalSection(&g_ds_lock);
         hr=g_xaudio->RegisterForCallbacks(&g_audio_engine_callback);
         if(FAILED(hr))Stop(268,"XAudio2 engine callback registration failed");
-        Log("DirectSoundCreate: XAudio2 stereo 48 kHz output");
+        if (!getenv("GH_LEGACY_REVERB")) {
+            IUnknown* effect = nullptr; HMODULE engine = GetModuleHandleW(L"XAudio2_9.dll");   // the one XAudio2Create loaded
+            const auto make = engine ? reinterpret_cast<HRESULT(__stdcall*)(IUnknown**)>(GetProcAddress(engine, "CreateAudioReverb")) : nullptr;
+            hr = make ? make(&effect) : E_NOTIMPL;
+            if (SUCCEEDED(hr)) {
+                XAUDIO2_EFFECT_DESCRIPTOR d{effect, TRUE, SpeakerChannels()}; XAUDIO2_EFFECT_CHAIN chain{1, &d};
+                hr = g_xaudio->CreateSubmixVoice(&g_reverb, 2, 48000, 0, 10, nullptr, &chain); effect->Release();
+            }
+            if (FAILED(hr)) Stop(268, "room reverb failed (%#lx)", static_cast<unsigned long>(hr));
+            SetRoom({100, -10000, 0, 0, 1, 0.5f, -10000, 0.02f, -10000, 0.04f, 100, 100, 5000});   // none, until the title asks for one
+            if (const char* v = getenv("GH_REVERB")) g_reverb_percent.store(std::clamp(atoi(v), 0, 100));
+            ApplyReverbLevel(g_reverb_percent.load());
+        }
+        DWORD mask = 0; g_master->GetChannelMask(&mask);
+        // The original constructor (0x1c8166), replaced here, keeps the console's
+        // audio setting where DirectSound's own 3D code and XACT look for it.
+        if (SpeakerChannels() == 6) *At<uint32_t>(0x1e34ac) = kXboxSurround;
+        Log("DirectSoundCreate: XAudio2 %s 48 kHz output (speaker mask %#lx)", SpeakerChannels() == 6 ? "5.1" : HeadphoneMode() ? "3D headphone" : "stereo", mask);
         StartCapture();
     }
     *out = DsAcquireDeviceInterface();
@@ -610,10 +836,21 @@ int32_t __stdcall DsSetMixBinHeadroom(uint32_t ds, uint32_t mask, uint32_t headr
 }
 int32_t __stdcall DsCommitDeferredSettings(uint32_t) { return 0; }   // settings are applied immediately
 int32_t __stdcall DsSetI3DL2Listener(uint32_t, uint32_t listener, uint32_t apply) {
-    Log("SetI3DL2Listener(%08x): recorded (reverb effects are not rendered)", listener);
+    const int32_t* n = At<int32_t>(listener); const float* f = At<float>(listener);   // DSI3DL2LISTENER
+    Log("room reverb%s: room %d, high %d, rolloff %.2f, decay %.2f s (high %.2f), reflections %d after %.3f s, reverb %d after %.3f s, diffusion %.0f, density %.0f, from %.0f Hz",
+        g_reverb ? "" : " (not played)", n[0], n[1], f[2], f[3], f[4], n[5], f[6], n[7], f[8], f[9], f[10], f[11]);
+    if (g_reverb) SetRoom({100, n[0], n[1], f[2], f[3], f[4], n[5], f[6], n[7], f[8], f[9], f[10], f[11]});
     return 0;
 }
-void __stdcall DsDoWork() { DsoundWork(); }
+void __stdcall DsDoWork() {
+    if (g_headphones_changed.exchange(false)) {   // here, not on the menu's thread: the title changes voices without a lock
+        EnterCriticalSection(&g_ds_lock);
+        for (auto& o : g_ds_objects) if (o.second->ear && o.first == o.second->object) ApplyVoiceParameters(o.second);
+        LeaveCriticalSection(&g_ds_lock);
+        Log("speakers: headphone directions %s", g_headphones_on.load() ? "on" : "off");
+    }
+    DsoundWork();
+}
 int32_t __stdcall DsDownloadEffectsImage(uint32_t ds, uint32_t image, uint32_t size, uint32_t location, uint32_t* desc) {
     Log("DownloadEffectsImage(%u bytes): recorded (DSP effects are not emulated)", size);
     if (desc) Stop(251, "DownloadEffectsImage with an image descriptor out-parameter not provided");
@@ -638,6 +875,7 @@ int32_t __stdcall DsCreateSoundBuffer(uint32_t ds, uint32_t desc, uint32_t* out,
         ReadMixBins(v, d[4]);
         HRESULT hr = g_xaudio->CreateSubmixVoice(&v->submix, 1, 48000);
         if (FAILED(hr)) Stop(264, "XAudio2 submix voice failed (%#lx)", static_cast<unsigned long>(hr));
+        if (g_reverb || HeadphoneMode()) { RouteVoice(v); ApplyVoiceParameters(v); }
         EnterCriticalSection(&g_ds_lock);
         NewDsObject(v); *out = DsInterface(v);
         LeaveCriticalSection(&g_ds_lock);
@@ -708,6 +946,7 @@ uint32_t __stdcall DsRelease(uint32_t object) {
         TraceAudioRoute(v,"release");
         DestroySourceVoice(v);
         if (v->submix) v->submix->DestroyVoice();
+        ReturnEar(v);
         delete v;
         HeapFree(g_pool_heap, 0, At<void>(object));
         return 0;
@@ -860,7 +1099,7 @@ int32_t __stdcall DsSetPitch(uint32_t object, int32_t pitch) {
 }
 int32_t __stdcall DsSetMixBins(uint32_t object, uint32_t mixbins) {
     EnterCriticalSection(&g_ds_lock); DsVoice* v = DsFind(object, "SetMixBins"); LeaveCriticalSection(&g_ds_lock);
-    ReadMixBins(v, mixbins); ApplyVoiceParameters(v); return 0;
+    ReadMixBins(v, mixbins); v->beside = v->mixbins; ApplyVoiceParameters(v); return 0;
 }
 int32_t __stdcall DsSetMixBinVolumes(uint32_t object, uint32_t mixbins) {
     EnterCriticalSection(&g_ds_lock); DsVoice* v = DsFind(object, "SetMixBinVolumes"); LeaveCriticalSection(&g_ds_lock);
@@ -870,6 +1109,7 @@ int32_t __stdcall DsSetMixBinVolumes(uint32_t object, uint32_t mixbins) {
         bool found = false;
         for (auto& m : v->mixbins) if (m.bin == bin) { m.volume = vol; found = true; }
         if (!found) v->mixbins.push_back({bin, vol});
+        for (auto& m : v->beside) if (m.bin == bin) m.volume = vol;
     }
     ApplyVoiceParameters(v); return 0;
 }
@@ -928,9 +1168,8 @@ int32_t __stdcall DsSetOutputBuffer(uint32_t object, uint32_t output) {
         return 0;   // a MIXIN buffer already outputs through its mix bins
     }
     if (dst && dst->kind != DsVoice::Submix) Stop(258, "SetOutputBuffer to a buffer that is not MIXIN (flags %#x)", dst->flags);
-    if (dst) { XAUDIO2_SEND_DESCRIPTOR sd{0, dst->submix}; XAUDIO2_VOICE_SENDS sends{1, &sd}; v->voice->SetOutputVoices(&sends); }
-    else v->voice->SetOutputVoices(nullptr);
-    v->output = dst;
+    if (v->output != dst) v->beside.clear();   // setting the same buffer again changes nothing on the console either
+    v->output = dst; RouteVoice(v);
     ApplyVoiceParameters(v);
     return 0;
 }
@@ -1165,7 +1404,10 @@ int32_t __stdcall DsSet3DVoiceData(uint32_t object, uint32_t data) {
     static const struct { uint32_t bit, first, count; } groups[] = {{1,1,1},{2,2,1},{4,3,2},{8,5,2},{0x10,7,2},{0x20,9,1},{0x40,10,2},{0x80,12,2}};
     for (const auto& g : groups) if (f & g.bit) for (uint32_t i = 0; i < g.count; ++i) v->voice3d[g.first + i] = d[g.first + i];
     v->voice3d[0] = d[0];
-    v->has_3d_data = true;
+    static const bool pan_trace = getenv("GH_PAN_TRACE") != nullptr;   // diagnostic: the angle against the camera's heading
+    if (pan_trace && (f & 0x40)) { const float* c = At<float>(0x507018); float a[2]; memcpy(a, &v->voice3d[10], 8);
+        Log("pan %08x across %.1f up %.1f heading %.1f", object, a[0], a[1], atan2f(2 * (c[3] * c[5] + c[4] * c[6]), 1 - 2 * (c[3] * c[3] + c[4] * c[4])) / 0.017453293f); }
+    v->has_3d_data = true; if (f & 0x40) v->has_direction = true;
     ApplyVoiceParameters(v);
     // Voices routed into this MIXIN buffer inherit its Doppler pitch.
     if (v->kind == DsVoice::Submix && (f & 0x20)) for (auto& o : g_ds_objects) if (o.second->output == v && o.first == o.second->object) ApplyVoiceParameters(o.second);

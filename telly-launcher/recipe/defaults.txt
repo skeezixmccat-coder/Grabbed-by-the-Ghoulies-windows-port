@@ -1,0 +1,8 @@
+# The amounts behind "HD" and "Reset to default". Build.ps1 -Defaults FILE takes them from a settings file.
+AmbientOcclusion=55
+SoftShadows=40
+BouncedColour=40
+Bloom=40
+Contrast=60
+Sharpening=60
+RayBounce=45

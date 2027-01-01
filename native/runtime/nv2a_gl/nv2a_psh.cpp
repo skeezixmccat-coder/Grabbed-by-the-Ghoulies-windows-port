@@ -26,7 +26,7 @@
  * You should have received a copy of the GNU General Public License
  * along with this program; if not, see <http://www.gnu.org/licenses/>.
  */
-// Modified for the Ghoulies native Windows preview, 2026-10-14 through 2026-10-19.
+// Modified for the Ghoulies native Windows port, 2026-10-14 through 2026-12-30.
 // Port integration, validation and rendering changes: see docs/PORT-PROVENANCE.md.
 #include "compat.h"
 /*
@@ -609,6 +609,43 @@ static QString* psh_convert(struct PixelShader *ps)
     qstring_append(preflight, "\n");
     qstring_append(preflight, "uniform vec4 fogColor;\n");
 
+    if (ps->state.soft_shadow == 2) {
+        /* Native port: penumbra from the silhouette's averaged distances. */
+        qstring_append(preflight, R"GLSL(uniform vec4 softLight;   // light size over the picture, 1 / length of the light's axis
+vec2 softDisc(int i, int n) { float a = 2.39996323 * float(i); return sqrt((float(i) + 0.5) / float(n)) * vec2(cos(a), sin(a)); }
+float softDistance(sampler2D m, vec2 uv, float reach, float n) {
+  vec2 s = textureLod(m, uv, log2(max(reach * n * 0.35, 1.0))).rg;
+  for (int i = 0; i < 8; ++i) s += textureLod(m, uv + softDisc(i, 8) * reach, log2(max(reach * n * 0.7, 1.0))).rg;
+  return s.r > 1.0e-3 ? s.g / s.r : -1.0;
+}
+float softEdge(float d, float b, float least) { return clamp(softLight.x * max(d - b, 0.0) / (b * d), least, 0.15); }
+float softCover(sampler2D m, vec2 uv, float r, float n) {
+  float a = 0.0, lod = log2(max(r * n * 0.5, 1.0));
+  for (int i = 0; i < 16; ++i) a += textureLod(m, uv + softDisc(i, 16) * r, lod).r;
+  return a / 16.0;
+}
+vec4 softShadow(sampler2D m, vec4 p) {
+  if (p.w <= 0.0) return vec4(0.0);
+  vec2 uv = p.xy / p.w;
+  float d = p.w * softLight.y, n = float(textureSize(m, 0).x), least = 0.6 / n, a = 0.0;
+  // What lies straight towards the light decides first, so a foot on the floor
+  // keeps its dark, sharp shadow although the rest of the body is near it too.
+  vec2 s = textureLod(m, uv, 0.0).rg;
+  float straight = s.r > 0.02 ? s.g / s.r : -1.0;
+  if (softLight.z > 0.0) return vec4(0.0, 0.0, 0.0, straight < 0.0 ? 0.0 : clamp((d - straight) / 60.0 + 0.1, 0.0, 1.0));
+  if (straight > 0.0) a = softCover(m, uv, softEdge(d, straight, least), n);
+  // Then what surrounds it, at the size such a distance would need.
+  float r = softEdge(d, max(d - 60.0, 0.4 * d), least), b = softDistance(m, uv, r, n);
+  if (b > 0.0) {
+    r = softEdge(d, b, least);
+    float again = softDistance(m, uv, r, n);
+    if (again > 0.0) r = softEdge(d, again, least);
+    a = max(a, softCover(m, uv, r, n));
+  }
+  return vec4(0.0, 0.0, 0.0, a);
+}
+)GLSL");
+    }
     /* Window Clipping */
     QString *clip = qstring_new();
     if (ps->state.window_clip_count != 0) {
@@ -681,7 +718,9 @@ static QString* psh_convert(struct PixelShader *ps)
             break;
         case PS_TEXTUREMODES_PROJECT2D:
             sampler_type = "sampler2D";
-            if (ps->state.rect_tex[i])
+            if (i == 0 && ps->state.soft_shadow == 2)
+                qstring_append(vars, "vec4 t0 = softShadow(texSamp0, pT0);\n");
+            else if (ps->state.rect_tex[i])
                 qstring_append_fmt(vars, "vec4 t%d = textureProj(texSamp%d, vec3(pT%d.xy * texScale%d / vec2(textureSize(texSamp%d, 0)), pT%d.w));\n", i, i, i, i, i, i);
             else
                 qstring_append_fmt(vars, "vec4 t%d = textureProj(texSamp%d, pT%d.xyw);\n", i, i, i);
@@ -880,6 +919,11 @@ static QString* psh_convert(struct PixelShader *ps)
     qstring_append(final, qstring_get_str(vars));
     qstring_append(final, qstring_get_str(ps->code));
     qstring_append(final, "fragColor = r0;\n");
+    if (ps->state.soft_shadow == 1) {
+        /* Native port: the silhouette's colour carries its distance from the light. */
+        qstring_append(final, "uint softCode = uint(clamp(1.0 / vtx.inv_w, 0.0, 1023.9) * 16384.0);\n"
+            "fragColor.rgb = vec3(uvec3(softCode >> 16, softCode >> 8, softCode) & 255u) / 255.0;\n");
+    }
     qstring_append(final, "}\n");
 
     qobject_unref(preflight);

@@ -31,6 +31,7 @@ struct Nv2aProf { int id; unsigned long long t0; Nv2aProf(int i) : id(i), t0(g_n
 #include <atomic>
 #include <unordered_map>
 #include <charconv>
+#include <cmath>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
@@ -38,6 +39,18 @@ struct Nv2aProf { int id; unsigned long long t0; Nv2aProf(int i) : id(i), t0(g_n
 #include <string>
 #include <set>
 #include <vector>
+#include <array>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <thread>
+#include <unordered_set>
+#include "nv2a_gl/effect_source.h"
+#include "pacing_trace.hpp"
+#include "rate_probe.hpp"
+#include "direct_present_bridge.hpp"
+#include "perf_panel.hpp"
+#include "live_settings.hpp"
 #include "../../include/kernel_exports.hpp"
 
 #pragma comment(lib, "bcrypt.lib")
@@ -52,6 +65,8 @@ extern "C" uint32_t Nv2aGlPendingInterrupts();
 extern "C" void Nv2aGlMethod(uint32_t subchannel, uint32_t method, uint32_t parameter);
 extern "C" void Nv2aGlFlushSurfaces();
 extern "C" bool Nv2aOwnedFault(uintptr_t address, uintptr_t eip);
+
+#include "keys.hpp"
 
 namespace {
 
@@ -92,11 +107,19 @@ uint32_t g_tls_zero_fill = 0, g_tls_raw_size = 0, g_tls_index_address = 0;
 void Log(const char* fmt, ...) {
     char line[2048];
     va_list args; va_start(args, fmt); vsnprintf(line, sizeof line, fmt, args); va_end(args);
+    // Buffered: a write+flush per line on the title thread cost ~6% of it
+    // (~90 lines/s). Flushed at most every 250 ms, and always at STOP.
+    static bool buffered = false; static ULONGLONG last_flush = 0;
     EnterCriticalSection(&g_log_lock);
-    fputs(line, stderr); fputc('\n', stderr); fflush(stderr);
-    if (g_report) { fputs(line, g_report); fputc('\n', g_report); fflush(g_report); }
+    if (!buffered) { setvbuf(stderr, nullptr, _IOFBF, 1 << 16); buffered = true; }
+    fputs(line, stderr); fputc('\n', stderr);
+    if (g_report) { fputs(line, g_report); fputc('\n', g_report); }
+    ULONGLONG now = GetTickCount64();
+    if (now - last_flush >= 250) { fflush(stderr); if (g_report) fflush(g_report); last_flush = now; }
     LeaveCriticalSection(&g_log_lock);
 }
+
+#include "pacing_emit.inc"
 
 // Diagnostic sampling profiler (GH_SAMPLE_PROFILE=1, test runs only): about
 // every millisecond the GPU thread is suspended for one GetThreadContext and
@@ -105,9 +128,14 @@ void Log(const char* fmt, ...) {
 // offline symbolisation against ghoulies_runtime.map.
 extern "C" DWORD Nv2aGpuThreadId();
 static uint32_t g_rt_lo = 0, g_rt_hi = 0, g_text_lo = 0, g_text_hi = 0;
-static DWORD WINAPI SampleProfilerThread(void*) {
-    DWORD tid = 0;
-    while (!(tid = Nv2aGpuThreadId())) Sleep(100);
+DWORD ProfilerTitleThread();   // GH_SAMPLE_PROFILE=guest samples the title thread instead
+static DWORD WINAPI SampleProfilerThread(void* oneshot_arg) {
+    DWORD tid = 0; int reports_left = oneshot_arg ? 2 : -1;   // F10: two 10 s reports, then stop
+    const char* mode = oneshot_arg ? nullptr : getenv("GH_SAMPLE_PROFILE");
+    const bool guest = mode && !strcmp(mode, "guest");
+    if (guest) { Sleep(30000); tid = ProfilerTitleThread(); if (!tid) { Log("sample profiler: no title thread"); return 0; } }
+    else while (!(tid = Nv2aGpuThreadId())) Sleep(100);
+    std::unordered_map<uint32_t, uint32_t> guest_hist;   // title code by 64-byte bucket
     HANDLE thread = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, tid);
     if (!thread) { Log("sample profiler: cannot open GPU thread (%lu)", GetLastError()); return 0; }
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
@@ -125,6 +153,7 @@ static DWORD WINAPI SampleProfilerThread(void*) {
             CONTEXT c{}; c.ContextFlags = CONTEXT_CONTROL;
             BOOL ok = GetThreadContext(thread, &c);
             ResumeThread(thread);
+            if (ok && guest && c.Eip >= kXbeBase && c.Eip < g_image_end) { guest_hist[c.Eip & ~63u]++; }
             if (ok && n < _countof(eips)) {
                 uint32_t eip = c.Eip; callers[n] = 0;
                 // Outside the runtime image (waits, driver): attribute the sample to
@@ -153,7 +182,15 @@ static DWORD WINAPI SampleProfilerThread(void*) {
         { char b2[64]; snprintf(b2, sizeof b2, "%zu", outside); modules[L"(outside runtime total)"] = uint32_t(outside); (void)b2; }
         std::string line; char buf[96];
         for (auto& kv : modules) { snprintf(buf, sizeof buf, " %ls:%u", kv.first.c_str(), kv.second); line += buf; }
-        Log("sample profile: %zu GPU-thread samples by module:%s", n, line.c_str());
+        Log("sample profile: %zu %s samples by module:%s", n, guest ? "title-thread" : "GPU-thread", line.c_str());
+        if (guest) {
+            std::vector<std::pair<uint32_t, uint32_t>> g(guest_hist.begin(), guest_hist.end());
+            std::sort(g.begin(), g.end(), [](auto& a, auto& b) { return a.second > b.second; });
+            std::string gl; char gb[32]; uint32_t total = 0; for (auto& kv : g) total += kv.second;
+            for (size_t i = 0; i < g.size() && i < 60; ++i) { snprintf(gb, sizeof gb, " %06x:%u", g[i].first, g[i].second); gl += gb; }
+            Log("sample profile title code (%u samples in the XBE image):%s", total, gl.c_str());
+            guest_hist.clear();
+        }
         std::vector<std::pair<uint32_t, uint32_t>> top(hist.begin(), hist.end());
         std::sort(top.begin(), top.end(), [](auto& a, auto& b) { return a.second > b.second; });
         line.clear();
@@ -167,7 +204,18 @@ static DWORD WINAPI SampleProfilerThread(void*) {
           for (size_t i = 0; i < tp.size() && i < 60; ++i) { snprintf(buf, sizeof buf, " %08x<%08x:%u", uint32_t(tp[i].first >> 32), uint32_t(tp[i].first), tp[i].second); line += buf; }
           Log("sample profile wait/driver callers:%s", line.c_str()); }
         n = 0;
+        if (reports_left > 0 && --reports_left == 0) { Log("sample profiler: F10 capture finished"); CloseHandle(thread); return 0; }
     }
+}
+// F10 in the game window: profile the GPU thread for 20 s (Owner diagnostics).
+extern "C" void StartOneShotProfiler() {
+    static volatile long running_until = 0;
+    long now = long(GetTickCount64() / 1000);
+    if (InterlockedCompareExchange(&running_until, now + 22, 0) != 0 && now < running_until) return;
+    running_until = now + 22;
+    HANDLE t = CreateThread(nullptr, 0, SampleProfilerThread, reinterpret_cast<void*>(1), 0, nullptr);
+    if (t) CloseHandle(t);
+    Log("sample profiler: F10 capture started (20 s, GPU thread)");
 }
 static void StartSampleProfiler() {
     if (!getenv("GH_SAMPLE_PROFILE")) return;
@@ -176,11 +224,17 @@ static void StartSampleProfiler() {
     Log("sample profiler: enabled (diagnostic)");
 }
 
+// Set by the presentation window when the first-view gate times out; the
+// monitor loop then logs guest thread states before STOP 292.
+std::atomic<bool> g_startup_stall{false};
+void StartupStalled() { g_startup_stall.store(true); }
 [[noreturn]] void Stop(int code, const char* fmt, ...) {
     char line[2048];
     va_list args; va_start(args, fmt); vsnprintf(line, sizeof line, fmt, args); va_end(args);
+    FlushPacing(true);
     Log("STOP %d: %s", code, line);
     EnterCriticalSection(&g_log_lock);
+    fflush(stderr);
     if (g_report) { fclose(g_report); g_report = nullptr; }
     TerminateProcess(GetCurrentProcess(), static_cast<UINT>(code));
     for (;;) {}
@@ -267,6 +321,30 @@ CRITICAL_SECTION g_guard_lock;
 thread_local uint8_t* t_reopened_page = nullptr;
 thread_local uint32_t t_kthread = 0;   // this thread's Xbox ETHREAD/KTHREAD address
 thread_local uint8_t* t_kpcr_page = nullptr;
+// Runtime-writable second view of this thread's KPCR page. The guest view is
+// read-only: the title's redirected fs reads (~4,400/s, mostly IRQL at +0x24)
+// no longer trap, while guest writes still stop as unprovided. IRQL mirroring
+// writes this view without changing page protection. GH_STRICT_KPCR=1 keeps the
+// earlier no-access guard, which also stops reads of unlisted fields.
+thread_local uint8_t* t_kpcr_rw = nullptr;
+const bool g_strict_kpcr = GetEnvironmentVariableW(L"GH_STRICT_KPCR", nullptr, 0) != 0;
+// Diagnostics (GH_GUARD_SITES=1): permitted guarded reads by guest EIP, block and offset.
+const bool g_guard_site_trace = GetEnvironmentVariableW(L"GH_GUARD_SITES", nullptr, 0) != 0;
+SRWLOCK g_guard_site_lock = SRWLOCK_INIT;
+std::unordered_map<uint64_t, uint64_t> g_guard_sites;
+void RecordGuardSite(uint32_t eip, char block, uint32_t offset) {
+    AcquireSRWLockExclusive(&g_guard_site_lock); ++g_guard_sites[(uint64_t(eip) << 32) | (uint64_t(uint8_t(block)) << 16) | offset]; ReleaseSRWLockExclusive(&g_guard_site_lock);
+}
+void LogGuardSites() {
+    if (!g_guard_site_trace) return;
+    std::vector<std::pair<uint64_t, uint64_t>> v;
+    AcquireSRWLockExclusive(&g_guard_site_lock); v.assign(g_guard_sites.begin(), g_guard_sites.end()); g_guard_sites.clear(); ReleaseSRWLockExclusive(&g_guard_site_lock);
+    std::sort(v.begin(), v.end(), [](auto& a, auto& b) { return a.second > b.second; });
+    char line[900]; int n = 0; line[0] = 0;
+    for (size_t i = 0; i < v.size() && i < 16 && n < 840; ++i)
+        n += snprintf(line + n, sizeof line - n, " %06x>%c+%x:%llu", uint32_t(v[i].first >> 32), char((v[i].first >> 16) & 0xff), uint32_t(v[i].first & 0xffff), v[i].second);
+    Log("guarded reads by EIP>block+offset:%s", line);
+}
 
 constexpr uint16_t kKpcrFields[] = {0x04, 0x1C, 0x20, 0x24, 0x28, 0x58, 0x278};
 constexpr uint16_t kEthreadFields[] = {0x28, 0x12C};
@@ -336,7 +414,16 @@ void CreateThreadEnv(uint8_t* tls_block, uint32_t tls_data_size, uint32_t stack_
         if (index * 4 + static_cast<int32_t>(tls_data_size) != 0) Stop(63, "TLS index %d does not address a %#x-byte block below the stack base", index, tls_data_size);
         stack_base = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(tls_block)) + tls_data_size;
     }
-    uint8_t* kpcr = static_cast<uint8_t*>(VirtualAlloc(nullptr, 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    uint8_t* kpcr = nullptr; uint8_t* kpcr_rw = nullptr;
+    if (g_strict_kpcr) kpcr = static_cast<uint8_t*>(VirtualAlloc(nullptr, 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    else {
+        HANDLE section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, 0x1000, nullptr);
+        if (!section) Stop(64, "cannot create KPCR section (%lu)", GetLastError());
+        kpcr = static_cast<uint8_t*>(MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, 0x1000));
+        kpcr_rw = static_cast<uint8_t*>(MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, 0x1000));
+        CloseHandle(section);   // the views keep the section alive
+        if (!kpcr || !kpcr_rw) Stop(64, "cannot map KPCR views (%lu)", GetLastError());
+    }
     uint8_t* ethread = prepared_kthread ? At<uint8_t>(prepared_kthread) :
         static_cast<uint8_t*>(VirtualAlloc(nullptr, 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
     if(prepared_kthread) {
@@ -356,6 +443,7 @@ void CreateThreadEnv(uint8_t* tls_block, uint32_t tls_data_size, uint32_t stack_
     put(ethread, 0x28, addr(tls_block));
     put(ethread, 0x12C, GetCurrentThreadId());
     RegisterGuarded(kpcr, "KPCR", kKpcrFields, _countof(kKpcrFields));
+    if (!g_strict_kpcr) { DWORD old; if (!VirtualProtect(kpcr, 0x1000, PAGE_READONLY, &old)) Stop(61, "cannot make KPCR read-only"); }
     if(prepared_kthread) {
         DWORD old;
         if(!VirtualProtect(ethread,0x1000,PAGE_NOACCESS,&old)) Stop(61,"cannot guard prepared ETHREAD");
@@ -363,7 +451,7 @@ void CreateThreadEnv(uint8_t* tls_block, uint32_t tls_data_size, uint32_t stack_
     } else RegisterGuarded(ethread, "ETHREAD", kEthreadFields, _countof(kEthreadFields));
     if (!TlsSetValue(g_kpcr_slot, kpcr)) Stop(65, "cannot bind KPCR to thread");
     t_kthread = addr(ethread);
-    t_kpcr_page = kpcr;
+    t_kpcr_page = kpcr; t_kpcr_rw = kpcr_rw;
     SetThreadIrqlVariable(irql);
     RegisterKthread(addr(ethread));
 }
@@ -504,6 +592,11 @@ void HookThreadCreation() {
 
 uint32_t g_watch_address = 0;
 std::atomic<uint32_t> g_watch_hits{0};
+// Diagnostic (GH_WATCH_READS=<hex guest address>): read/write data breakpoint;
+// each distinct instruction that touches the address is logged once with a
+// stack, so the code that consumes a value can be found.
+uint32_t g_watch_reads = 0;
+uint32_t g_watch_read_eips[256] = {}; unsigned g_watch_read_count = 0;
 DWORD_PTR g_guest_cpu_mask = 0;
 
 HANDLE CreateNativeThread(SIZE_T stack_reserve, LPTHREAD_START_ROUTINE start, void* arg, bool suspended, bool guest_cpu = true) {
@@ -519,13 +612,13 @@ HANDLE CreateNativeThread(SIZE_T stack_reserve, LPTHREAD_START_ROUTINE start, vo
             Stop(27, "cannot set guest thread CPU affinity (%lu)", GetLastError());
         Log("thread %lu: guest CPU affinity %#lx", GetThreadId(thread), static_cast<unsigned long>(g_guest_cpu_mask));
     }
-    if (thread && g_watch_address) {
+    if (thread && (g_watch_address || g_watch_reads)) {
         CONTEXT c{}; c.ContextFlags = CONTEXT_DEBUG_REGISTERS;
         if (!GetThreadContext(thread, &c)) Stop(230, "watch: GetThreadContext failed (%lu)", GetLastError());
         if (c.Dr7 & 0xFF) Stop(230, "watch: thread already has debug breakpoints");
-        c.Dr0 = g_watch_address; c.Dr6 = 0; c.Dr7 = 0x000D0001;
+        c.Dr0 = g_watch_reads ? g_watch_reads : g_watch_address; c.Dr6 = 0; c.Dr7 = g_watch_reads ? 0x000F0001 : 0x000D0001;
         if (!SetThreadContext(thread, &c)) Stop(230, "watch: SetThreadContext failed (%lu)", GetLastError());
-        Log("watch: armed %08x on thread %lu before start", g_watch_address, GetThreadId(thread));
+        Log("watch: armed %08x (%s) on thread %lu before start", DWORD(c.Dr0), g_watch_reads ? "read/write" : "write", GetThreadId(thread));
     }
     if (thread && !suspended && ResumeThread(thread) == DWORD(-1)) Stop(230, "ResumeThread failed (%lu)", GetLastError());
     return thread;
@@ -543,6 +636,18 @@ void TrackThread(HANDLE thread) {
     EnterCriticalSection(&g_threads_lock);
     g_threads.push_back({own, GetThreadId(own)});
     LeaveCriticalSection(&g_threads_lock);
+}
+DWORD ProfilerTitleThread() {
+    EnterCriticalSection(&g_threads_lock);
+    DWORD id = 0; ULONGLONG best = 0;   // the busiest live Xbox thread so far
+    for (const auto& t : g_threads) {
+        FILETIME c, e, k, u;
+        if (WaitForSingleObject(t.handle, 0) != WAIT_TIMEOUT || !GetThreadTimes(t.handle, &c, &e, &k, &u)) continue;
+        ULONGLONG busy = (ULONGLONG(k.dwHighDateTime) << 32 | k.dwLowDateTime) + (ULONGLONG(u.dwHighDateTime) << 32 | u.dwLowDateTime);
+        if (busy >= best) { best = busy; id = t.id; }
+    }
+    LeaveCriticalSection(&g_threads_lock);
+    return id;
 }
 
 struct XboxThreadStart { uint32_t start_routine, start_context, system_routine, tls_data_size, kthread; };
@@ -567,10 +672,13 @@ DWORD WINAPI XboxThreadProc(void* p) {
     ExitThread(0);
 }
 
+extern "C" void Nv2aPrepareDiscEffects(); void InstallBuiltInEffects();
 #include "xbox_io.inc"
 #include "nv2a.inc"
+#include "d3d_fastpaths.inc"
 #include "presentation.inc"
 #include "gpu.inc"
+#include "effect_disc.inc"
 
 // --- Kernel functions --------------------------------------------------------------
 
@@ -828,13 +936,31 @@ void __stdcall KeInitializeTimerEx(uint32_t timer, uint32_t type) {
 
 #include "kernel_sync.inc"
 
+#include "game_language.hpp"
+const game_language::Entry& XboxGameLanguage() {
+    static const auto& language = []() -> const game_language::Entry& {
+        char code[3] = {};
+        const DWORD n=GetEnvironmentVariableA("GH_GAME_LANGUAGE",code,sizeof code);
+        return game_language::Parse(n==2 ? code : nullptr);
+    }();
+    return language;
+}
+
 // 24 ExQueryNonVolatileSetting(index, Type*, Value, ValueLength, ResultLength*).
 // Console EEPROM settings are not available; each provided index has a
 // declared value describing a North American retail console (not recovered
 // EEPROM). Every other index stops the run.
+// User video flags (XC_VIDEO, also reported by AV_QUERY_AV_CAPABILITIES):
+// 0x00010000 = widescreen (16:9 anamorphic). GH_WIDESCREEN=0 selects 4:3.
+uint32_t VideoFlags() {
+    static const uint32_t flags = [] { char v[8] = {}; DWORD n = GetEnvironmentVariableA("GH_WIDESCREEN", v, sizeof v);
+        return (n && v[0] == '0') ? 0u : 0x00010000u; }();
+    return flags;
+}
+bool PresentationWidescreen() { return (VideoFlags() & 0x00010000u) != 0; }
 struct DeclaredSetting { uint32_t index; uint32_t value; const char* meaning; };
 const DeclaredSetting kSettings[] = {
-    {0x07, 1, "XC_LANGUAGE: English"},
+    {0x07, 1, "XC_LANGUAGE: English"},   // effective value selected below
     {0x08, 0x00010000u, "XC_VIDEO: widescreen"},
     {0x09, 0, "XC_AUDIO: stereo"},
     {0x0A, 0, "XC_P_CONTROL_GAMES: no restriction"},
@@ -854,22 +980,29 @@ int32_t __stdcall ExQueryNonVolatileSetting(uint32_t index, uint32_t* type, uint
     if (!type || !value) Stop(107, "ExQueryNonVolatileSetting: null output");
     *type = 4;     // REG_DWORD
     *value = setting->value;
-    Log("ExQueryNonVolatileSetting(%#x) -> %#x (%s)", index, setting->value, setting->meaning);
+    if (index == 0x08) *value = VideoFlags();   // XC_VIDEO: widescreen per GH_WIDESCREEN
+    const char* meaning=setting->meaning;
+    if (index == 0x09 && SpeakerChannels() == 6) { *value = kXboxSurround; meaning = "XC_AUDIO: surround, Dolby Digital"; }
+    if (index == 0x07) { const auto& locale=XboxGameLanguage(); *value=locale.xbox_value; meaning=locale.meaning; }
+    Log("ExQueryNonVolatileSetting(%#x) -> %#x (%s)", index, *value, meaning);
     return kStatusSuccess;
 }
 
 // Memory accounting for MmQueryStatistics: see the counters above.
+
+#include "low_memory.inc"
 
 // 184 NtAllocateVirtualMemory(BaseAddress*, ZeroBits, RegionSize*, AllocationType, Protect)
 int32_t __stdcall NtAllocateVirtualMemory(uint32_t* base, uint32_t zero_bits, uint32_t* size, uint32_t type, uint32_t protect) {
     constexpr uint32_t kSupportedTypes = MEM_RESERVE | MEM_COMMIT | MEM_TOP_DOWN | 0x800000 /* MEM_NOZERO: Windows zeroes anyway */;
     if (!base || !size || zero_bits || (type & ~kSupportedTypes) || !(type & (MEM_RESERVE | MEM_COMMIT)))
         Stop(110, "NtAllocateVirtualMemory(base*=%p zero=%u type=%#x protect=%#x): unsupported request", static_cast<void*>(base), zero_bits, type, protect);
-    void* result = VirtualAlloc(reinterpret_cast<void*>(static_cast<uintptr_t>(*base)), *size, type & ~0x800000u, protect);
+    void* result = *base ? nullptr : TakeLowMemory(*size, type & ~0x800000u, protect);
+    if (!result) result = VirtualAlloc(reinterpret_cast<void*>(static_cast<uintptr_t>(*base)), *size, type & ~0x800000u, protect);
     if (!result) Stop(111, "NtAllocateVirtualMemory(base %08x size %#x type %#x protect %#x) failed (error %lu)", *base, *size, type, protect, GetLastError());
     MEMORY_BASIC_INFORMATION mbi{};
     VirtualQuery(result, &mbi, sizeof mbi);
-    if (reinterpret_cast<uintptr_t>(result) >= 0x80000000u) Stop(112, "NtAllocateVirtualMemory returned %p above the Xbox user range", result);
+    if (reinterpret_cast<uintptr_t>(result) >= 0x80000000u) Stop(112, "NtAllocateVirtualMemory(base %08x size %#x type %#x) returned %p above the Xbox user range", *base, *size, type, result);
     Log("NtAllocateVirtualMemory(base %08x size %#x type %#x protect %#x) -> %p size %#lx", *base, *size, type, protect, result,
         static_cast<unsigned long>(mbi.RegionSize));
     *base = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(result));
@@ -913,6 +1046,7 @@ int32_t __stdcall XeLoadSection(uint32_t header) {
         memset(At<uint8_t>(va) + rsize, 0, vsize - rsize);
         PatchTscSites(va, rsize); // reapply after a section is unloaded/reloaded
         PatchTimingResearch(va, rsize);
+        PatchD3dFastPaths(va, rsize);
     }
     LeaveCriticalSection(&g_section_lock);
     Log("XeLoadSection(%s @ %08x, %#x bytes): references %u -> %u", At<const char>(h[5]), va, vsize, count, count + 1);
@@ -1102,6 +1236,7 @@ int32_t __stdcall NtFreeVirtualMemory(uint32_t* base, uint32_t* size, uint32_t t
         Log("NtFreeVirtualMemory(%08x, %#x, %#x) failed (error %lu)", address, bytes, type, e);
         return static_cast<int32_t>(0xC000009F);   // STATUS_INVALID_PAGE_PROTECTION... (unexpected) 
     }
+    if (type == MEM_RELEASE) ReturnLowMemory(start);
     if (mbi.State == MEM_COMMIT) g_virtual_committed -= std::min<uint64_t>(g_virtual_committed.load(), end - start);
     if (type == MEM_RELEASE) g_virtual_reserved -= std::min<uint64_t>(g_virtual_reserved.load(), end - start);
     *base = start; *size = end - start;
@@ -1320,6 +1455,16 @@ LONG CALLBACK Vectored(EXCEPTION_POINTERS* ep) {
 
     if (code == EXCEPTION_SINGLE_STEP) {
         bool handled = HandleTimingMovementWatch(c);
+        if (g_watch_reads && c->Dr0 == g_watch_reads && (c->Dr6 & 1)) {
+            c->Dr6 &= ~1u; handled = true;
+            bool seen = false;
+            for (unsigned i = 0; i < g_watch_read_count; ++i) if (g_watch_read_eips[i] == c->Eip) { seen = true; break; }
+            if (!seen && g_watch_read_count < 256) {
+                g_watch_read_eips[g_watch_read_count++] = c->Eip;
+                Log("watch reads: new site %u next EIP %08x value %08x thread %lu esi=%08x edi=%08x ebp=%08x", g_watch_read_count, c->Eip, *At<uint32_t>(g_watch_reads), GetCurrentThreadId(), c->Esi, c->Edi, c->Ebp);
+                LogStack(c->Esp, 10);
+            }
+        }
         // A data breakpoint traps after the writing instruction. It may also
         // coincide with the trap used to close one of our guarded pages.
         if (g_watch_address && c->Dr0 == g_watch_address && (c->Dr6 & 1)) {
@@ -1360,6 +1505,7 @@ LONG CALLBACK Vectored(EXCEPTION_POINTERS* ep) {
             t_reopened_page = block->page;
             c->EFlags |= 0x100;   // trap after this one instruction
             g_guarded_reads.fetch_add(1, std::memory_order_relaxed);
+            if (g_guard_site_trace) RecordGuardSite(c->Eip, block->name[0], offset);
             return EXCEPTION_CONTINUE_EXECUTION;
         }
         const char* where = SectionName(c->Eip);
@@ -1549,8 +1695,9 @@ void MapXbe(const std::vector<uint8_t>& d) {
     if (patched_tsc != _countof(kNativeTscSites)) Stop(231, "not all reviewed RDTSC sites were loaded");
     for (const auto& section : g_sections)
         if ((section.flags & (kSectionPreload | kSectionExecutable)) == (kSectionPreload | kSectionExecutable))
-            PatchTimingResearch(section.va, section.rsize);
+            { PatchTimingResearch(section.va, section.rsize); PatchD3dFastPaths(section.va, section.rsize); }
     InstallReplacements();
+    InstallBuiltInEffects();
     InstallDsound();
     PatchFsSites();
     FlushInstructionCache(GetCurrentProcess(), At<void>(base), image);
@@ -1577,6 +1724,7 @@ extern "C" __declspec(dllexport) void __cdecl GhRun() {
         size_t slash = report_path.find_last_of(L"\\/");
         g_frame_dir = slash == std::wstring::npos ? L"." : report_path.substr(0, slash);
     }
+    ConfigurePacing(g_report ? argv[2] : nullptr);
     wchar_t watch[32] = {};
     DWORD watch_length = GetEnvironmentVariableW(L"GH_WATCH", watch, 32);
     if (watch_length >= 32) Stop(230, "GH_WATCH value exceeds the diagnostic address buffer");
@@ -1587,6 +1735,12 @@ extern "C" __declspec(dllexport) void __cdecl GhRun() {
             Stop(230, "GH_WATCH must name an aligned four-byte address in contiguous RAM");
         g_watch_address = address;
     }
+    {   wchar_t reads[32] = {};
+        DWORD n = GetEnvironmentVariableW(L"GH_WATCH_READS", reads, 32);
+        if (n >= 32) Stop(230, "GH_WATCH_READS value too long");
+        if (n) { wchar_t* end = nullptr; unsigned long a = wcstoul(reads, &end, 16);
+            if (end == reads || *end || (a & 3) || a < 0x10000) Stop(230, "GH_WATCH_READS must be an aligned guest address");
+            g_watch_reads = a; } }
     DWORD timeout_ms = argc > 3 ? static_cast<DWORD>(_wtoi(argv[3])) * 1000u : 30000u;
 
     Log("Ghoulies native runtime N5 (NV2A LLE)");
@@ -1618,7 +1772,8 @@ extern "C" __declspec(dllexport) void __cdecl GhRun() {
         static_cast<unsigned long>(legacy_length ? g_guest_cpu_mask : process_mask));
     InitializeCriticalSection(&g_section_lock);
     ReserveContiguousWindow();
-    g_pool_heap = HeapCreate(0, 0, 0);
+    HoldLowMemory();
+    g_pool_heap = HeapCreate(0, 0x200000, 0);   // room enough from the start: later growth could land above 2 GB
     ReserveNv2a();
     InitializeNativeClock();
     Log("clock: console TSC %llu Hz, host QPC %llu Hz, boot-relative epoch", kXboxTscFrequency, g_tsc_host_frequency);
@@ -1626,6 +1781,7 @@ extern "C" __declspec(dllexport) void __cdecl GhRun() {
     InitializeIo();
     MapXbe(xbe);
     g_xbe_file = std::move(xbe);
+    RunGpuJob(Nv2aPrepareDiscEffects, true);
     InitializePresentation();
     StartSampleProfiler();
     HANDLE dpc_thread = CreateNativeThread(0x100000, DpcDispatcherThread, nullptr, false);
@@ -1647,6 +1803,7 @@ extern "C" __declspec(dllexport) void __cdecl GhRun() {
     ULONGLONG deadline = GetTickCount64() + timeout_ms;
     for (;;) {
         Sleep(100);
+        FlushPacing();
         EnterCriticalSection(&g_threads_lock);
         std::vector<TrackedThread> threads = g_threads;
         LeaveCriticalSection(&g_threads_lock);
@@ -1681,13 +1838,13 @@ extern "C" __declspec(dllexport) void __cdecl GhRun() {
               for (size_t i = 0; i < per.size() && i < 4; ++i) n += snprintf(buf + n, sizeof buf - n, " %lu:%.0f%%", per[i].second, per[i].first / 1e6);
               unsigned long long g = cpu(g_gpu_thread_handle); double gpu_pct = (g - last_gpu) / 1e6; last_gpu = g;
               static unsigned long long last_vblanks = 0; unsigned long long vb = g_vblanks.load();
-              Log("cpu: Xbox threads %.0f%% of one CPU (busiest%s), GPU thread %.0f%%; %llu vblanks", guest / 1e6, buf, gpu_pct, vb - last_vblanks); last_vblanks = vb; }
-            { uint32_t st = 0, bu = 0, mx = 0; AudioLiveCounts(st, bu, mx); Log("audio: live streams %u, buffers %u, MIXIN (3D sources) %u", st, bu, mx); }
+              Log("cpu: Xbox threads %.0f%% of one CPU (busiest%s), GPU thread %.0f%%; %llu vblanks", guest / 1e6, buf, gpu_pct, vb - last_vblanks); last_vblanks = vb; LogMmioSites(); LogGuardSites(); }
+            { uint32_t st = 0, bu = 0, mx = 0; AudioLiveCounts(st, bu, mx); Log("audio: live streams %u, buffers %u, MIXIN (3D sources) %u", st, bu, mx); LogSoundWork(); }
             Log("readbacks: %llu calls, %llu MiB colour, %llu MiB depth", g_nv2a_readbacks[0], g_nv2a_readbacks[2] >> 20, g_nv2a_readbacks[3] >> 20);
             Log("memory: private %zu MiB, free address space %zu MiB (largest %zu MiB), gpu methods %llu, shader compiles %llu, texture uploads %llu, surface uploads %llu, presents %llu",
                 pmc.PrivateUsage >> 20, free_total >> 20, largest >> 20, g_gpu_methods, gl_counts[0], gl_counts[1], gl_counts[2], g_frames);
         }
-        if (GetTickCount64() < deadline) continue;
+        if (GetTickCount64() < deadline && !g_startup_stall.load()) continue;
         Log("timeout after %lu s: %zu of %zu Xbox threads running; %llu guarded reads", timeout_ms / 1000, alive, threads.size(), g_guarded_reads.load());
         // Diagnostics acquire GPU/audio locks; a suspended guest can own them.
         // Collect these live snapshots before suspending for register/stack dumps.
@@ -1702,6 +1859,7 @@ extern "C" __declspec(dllexport) void __cdecl GhRun() {
             Log("thread %lu: EIP %08x (%s)", t.id, c.Eip, where ? where : "outside image");
             LogStack(c.Esp, 12);
         }
+        if (g_startup_stall.load()) Stop(292, "startup stalled: picture and sound not ready within 45 seconds; close this message and relaunch");
         Stop(6, "timeout: no unsupported dependency reached");
     }
 }

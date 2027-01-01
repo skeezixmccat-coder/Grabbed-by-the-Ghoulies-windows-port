@@ -1,4 +1,4 @@
-// Modified for the Ghoulies native Windows preview, 2026-10-14 through 2026-10-19.
+// Modified for the Ghoulies native Windows port, 2026-10-14 through 2026-12-30.
 // Port integration, validation and rendering changes: see docs/PORT-PROVENANCE.md.
 /*
  * QEMU Geforce NV2A pixel shader translation
@@ -61,6 +61,9 @@ typedef struct PshState {
 
     /* Native port: SET_LIGHT_TWO_SIDE_ENABLE (SETUPRASTER bit 24) */
     bool two_sided_lighting;
+
+    /* Native port: soft shadows (soft_shadows.inc); 1 silhouette, 2 overlay, else 0 */
+    uint8_t soft_shadow;
 } PshState;
 
 QString *psh_translate(const PshState state);
