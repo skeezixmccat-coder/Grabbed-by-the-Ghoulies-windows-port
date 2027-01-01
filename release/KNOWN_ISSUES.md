@@ -1,4 +1,4 @@
-# Known issues, 1.0.9
+# Known issues, 1.0.10
 
 ## Not tested
 - Intel graphics, Windows 10, Windows on ARM, Linux with Wine or Proton, Steam Deck.

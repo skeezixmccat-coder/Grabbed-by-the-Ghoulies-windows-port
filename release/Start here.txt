@@ -1,4 +1,4 @@
-Ghoulies Remastered 1.0.9   -   unofficial fan project
+Ghoulies Remastered 1.0.10   -   unofficial fan project
 
 You need your own disc image (.iso) of the USA release of Grabbed by the Ghoulies.
 Nothing from the game is included.

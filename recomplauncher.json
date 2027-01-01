@@ -66,7 +66,7 @@
       "os": "64-bit Windows 10 or 11",
       "gpu": "A graphics card whose driver supports OpenGL 4.5"
     },
-    "notes": "Tested on one PC only: Windows 11 with an NVIDIA GeForce RTX 5070 Ti. AMD and Intel graphics and Windows 10 have not been tested. Needs a controller Windows knows as an Xbox controller, or keyboard and mouse."
+    "notes": "Tested by us on one PC with Windows 11 and an NVIDIA GeForce RTX 5070 Ti, briefly on AMD Radeon graphics. A player runs it on a ROG Xbox Ally X. Intel graphics and Windows 10 have not been tested. Needs a controller Windows knows as an Xbox controller, or keyboard and mouse."
   },
   "config": [
     {
@@ -424,6 +424,29 @@
       },
       "defaults": {
         "Sharpening": "60"
+      }
+    },
+    {
+      "id": "Fullscreen",
+      "label": "Start in full screen",
+      "group": "Picture",
+      "help": "F11 or Alt+Enter switch it during play.",
+      "choices": [
+        {
+          "label": "On",
+          "set": {
+            "Fullscreen": "true"
+          }
+        },
+        {
+          "label": "Off",
+          "set": {
+            "Fullscreen": "false"
+          }
+        }
+      ],
+      "defaults": {
+        "Fullscreen": "false"
       }
     },
     {

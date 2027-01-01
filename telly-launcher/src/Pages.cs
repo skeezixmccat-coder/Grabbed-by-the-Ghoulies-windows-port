@@ -22,8 +22,7 @@ internal sealed partial class Telly {
             Heading(g,Page=="graphics"?"Light & shade":"Textures & diagnostics",986,200,710);
             Art.Stroke(g,Color.FromArgb(92,79,42,36),2,953,217,961,719);
             if(Page=="advanced"){
-                Note(g,"F10   In-game menu      F2   Photo mode      F9   Screenshot",228,636,712);
-                Note(g,"F8   Frame time      F7   Performance trace",228,684,710);
+                Note(g,"F10   In-game menu      F7   Performance trace",228,684,710);
                 if(LaunchCore.ActiveLabSwitches()!="")Note(g,"Comparison switches are active",987,644,708);
                 Note(g,D.TestProfile?"Separate test-run saves":"Saves are in the native-storage folder",987,690,708);
             }
@@ -188,6 +187,7 @@ internal sealed partial class Telly {
             Slider("RayBounce","Ray-traced bounce",2,"Trace light between surfaces, also from beyond the screen. The most expensive setting: turning it on at all is what costs performance, and 5% costs the same as 100%. F10 can change it in the game.");
             Switch100("RayShadows","Ray-traced shadows",3,"Objects in the room shade each other. Characters keep their soft shadows. F10 can switch it in the game.");
             Toggle("BroadOcclusion","Broad ambient occlusion",4,"Add shading in corners as well as at contacts. Requires ambient occlusion above zero.");
+            Toggle("Fullscreen","Start in full screen",5,"Fill the whole screen from the start. F11 or Alt+Enter still switch it while you play.");
             Toggle("ReplaceTextures","HD textures",7,"Use the pictures in the textures\\replace folder.");
             Toggle("DumpTextures","Texture dump mode",8,"Write game textures to the textures\\dump folder while playing. Can cause stutter. Keep dumps private.");
             Toggle("PerfOverlay","FPS and frame time (F8)",9,"Show submitted frame rate and pacing. Press F8 during play to switch it on or off.");

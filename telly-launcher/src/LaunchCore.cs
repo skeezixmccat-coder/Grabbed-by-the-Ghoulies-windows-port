@@ -24,6 +24,7 @@ public sealed class Settings {
     public bool DumpTextures = false;
     public bool ReplaceTextures = true;
     public bool Widescreen = true;
+    public bool Fullscreen = false;    // start that way; F11 or Alt+Enter still switch it
     public bool PerfOverlay = false;   // FPS / frame-time panel (F8 toggles in game)
     public int Bloom = 0, Contrast = 0, Sharpening = 0;
     public int AmbientOcclusion = 0;   // 0 is off; 100 is meant to be a touch too much
@@ -338,6 +339,7 @@ public static class LaunchCore {
         p.EnvironmentVariables["GH_MENU_SETTINGS"]=MenuSettingsFile(root);
         p.EnvironmentVariables["GH_SCREENSHOTS"]=Path.Combine(root,"screenshots");
         p.EnvironmentVariables["GH_WIDESCREEN"]=s.Widescreen?"1":"0";
+        if(s.Fullscreen) p.EnvironmentVariables["GH_FULLSCREEN"]="1";
         if(s.PerfOverlay) p.EnvironmentVariables["GH_PERF_OVERLAY"]="1";
         if(s.Bloom>0) p.EnvironmentVariables["GH_BLOOM"]=s.Bloom.ToString();
         if(s.Contrast>0) p.EnvironmentVariables["GH_CONTRAST"]=s.Contrast.ToString();

@@ -85,7 +85,7 @@ internal sealed partial class Telly {
     // HD without the four effects that cost a small graphics chip by far the most. Measured on a Radeon with two cores at 2x:
     // 153 pictures a second became 32 with ambient occlusion, 50 with bounced colour and 74 with ray-traced shadows; the rest cost little.
     static void LookHandheld(Settings s){
-        LookHd(s);s.RenderScale=3;s.AmbientOcclusion=s.BouncedColour=s.RayShadows=s.RayBounce=0;
+        LookHd(s);s.Fullscreen=true;s.RenderScale=3;s.AmbientOcclusion=s.BouncedColour=s.RayShadows=s.RayBounce=0;
     }
     static void LookOriginal(Settings s){
         s.RenderScale=1;s.Anisotropy=1;s.AntiAliasing="Off";s.Fxaa=false;s.FineImage=false;s.Widescreen=false;s.ReplaceTextures=false;
@@ -94,7 +94,7 @@ internal sealed partial class Telly {
     void StartSetup(){
         questions=new[]{
             new Question{Page="setup-look",Heading="How should the game look?",Hint="Not sure? Take HD. You can change your mind at any time.",Names=new[]{"HD","Handheld","Original"},
-                Texts=new[]{"A sharp widescreen picture with smooth edges, softer shadows and richer light.","HD without the most demanding light effects. For handhelds and smaller graphics chips.","Just like on the Xbox, with its own resolution, 4:3 shape and plain lighting."},
+                Texts=new[]{"A sharp widescreen picture with smooth edges, softer shadows and richer light.","HD without the most demanding light effects, in full screen. For handhelds and smaller graphics chips.","Just like on the Xbox, with its own resolution, 4:3 shape and plain lighting."},
                 Set=new Action<Settings>[]{LookHd,LookHandheld,LookOriginal}},
             new Question{Page="setup-rays",Heading="Would you like ray tracing?",Hint="It makes light and shadow more lifelike, but asks a lot of your graphics card.",Names=new[]{"No, thanks","Shadows","Shadows and bounced light"},
                 Texts=new[]{"Best for most PCs. The game still looks great.","Furniture and objects shade each other. For fast graphics cards.","Light also carries colour around the room. For the very fastest graphics cards."},

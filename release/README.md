@@ -1,4 +1,4 @@
-# Ghoulies Remastered 1.0.9
+# Ghoulies Remastered 1.0.10
 
 An unofficial Windows version of the Xbox game *Grabbed by the Ghoulies* (2003). It runs the original game code from your own disc image, with its own Windows graphics, sound and input behind it.
 
@@ -56,7 +56,7 @@ These are the keys to begin with. Launcher > **Controls** > **Change keys** give
 | F3 | First person, just for fun. Look with the mouse, or hold X / Y (E / Q, unless you changed them) to look down / up, both for level. |
 | F9 | Screenshot at the full rendered size (from 2x), in `screenshots` |
 | F8 | Frame rate display |
-| F11 or Alt+Enter | Full screen |
+| F11 or Alt+Enter | Full screen (to start that way: Advanced > Start in full screen) |
 
 ## What it adds
 

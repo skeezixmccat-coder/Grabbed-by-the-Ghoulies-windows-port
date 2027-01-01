@@ -104,7 +104,7 @@ void PaintPresentation(HDC dc, int width, int height, pace::PaintKey* key) {
 #include "game_menu.inc"
 // Borderless fullscreen on the window's monitor (F11 or Alt+Enter toggles;
 // Esc in fullscreen returns to the window, Esc in a window closes the game).
-static bool g_fullscreen=false; static WINDOWPLACEMENT g_windowed_place{sizeof(WINDOWPLACEMENT)}; static LONG_PTR g_windowed_style=0;
+static bool g_fullscreen=false, g_start_fullscreen=false; static WINDOWPLACEMENT g_windowed_place{sizeof(WINDOWPLACEMENT)}; static LONG_PTR g_windowed_style=0;
 static void ToggleFullscreen(HWND window) {
     if (!g_fullscreen) {
         MONITORINFO mi{sizeof mi};
@@ -186,6 +186,7 @@ LRESULT CALLBACK PresentationProc(HWND window, UINT message, WPARAM wp, LPARAM l
                 // Windows overrides the first ShowWindow call with that value.
                 // SetWindowPos explicitly reveals only this gated scan-out window,
                 // leaving the console and WGL context hidden (MSDN ShowWindow).
+                if (g_start_fullscreen) ToggleFullscreen(window);   // before it is seen, so that no small window flashes up
                 if (!SetWindowPos(window,HWND_TOP,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_SHOWWINDOW))
                     Stop(291,"cannot show presentation window (%lu)",GetLastError());
                 if (!IsWindowVisible(window)) Stop(291,"presentation window remained hidden after show request");
@@ -262,6 +263,9 @@ void InitializePresentation() {
             Stop(291,"attic pad requires foreground isolated attic-* storage and no captures");
         g_attic_pad=true;
     }
+    wchar_t full[2]={}; n=GetEnvironmentVariableW(L"GH_FULLSCREEN",full,_countof(full));
+    if(n && (n!=1 || full[0]!=L'1')) Stop(291,"GH_FULLSCREEN must be 1 or unset");
+    g_start_fullscreen=n!=0;
     wchar_t overlay[2]={}; n=GetEnvironmentVariableW(L"GH_PERF_OVERLAY",overlay,_countof(overlay));
     if(n && (n!=1 || overlay[0]!=L'1')) Stop(291,"GH_PERF_OVERLAY must be 1 or unset");
     g_overlay_on=n!=0;
