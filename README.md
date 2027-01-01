@@ -98,6 +98,21 @@ Measured on a tiny AMD chip with only 2 graphics cores, in the Chapter 5 dining 
 
 Ray-traced bounced light was not part of this test. It costs the most of all settings.
 
+### Processor
+
+The game needs little from the processor. Same room at 2x with HD textures and every effect on except ray tracing, a 240 FPS cap and a GeForce RTX 5070 Ti, on a Ryzen 7 9850X3D held back in different ways:
+
+| Processor | Entering the room | Once it settles |
+|---|---|---|
+| 8 cores, full speed (about 5.5 GHz) | 229–237 | 240 |
+| 4 cores, full speed | 229–235 | 240 |
+| 2 cores, full speed | 225–229 | 240 |
+| 8 cores at 3 GHz | 171–184 | 236 |
+| 4 cores at 3 GHz, little cache | 137–147 | 186–190 |
+| 2 cores at 3 GHz, little cache | 128–139 | 175–184 |
+
+Clock speed matters most, the number of cores hardly at all. Older processors do less per GHz, so expect lower numbers there. On handhelds and laptops the graphics chip is usually the limit.
+
 ## If something goes wrong
 
 - **The game stops:** the launcher shows the reason. Advanced > **Open logs** opens the folder; `report.txt` in the newest one is what a bug report needs, with your graphics card, the chapter and the room.
