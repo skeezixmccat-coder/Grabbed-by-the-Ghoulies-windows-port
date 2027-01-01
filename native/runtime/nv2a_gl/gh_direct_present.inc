@@ -51,12 +51,16 @@ public:
         };
         auto set=reinterpret_cast<BOOL(WINAPI*)(int)>(optional("wglSwapIntervalEXT"));
         auto get=reinterpret_cast<int(WINAPI*)()>(optional("wglGetSwapIntervalEXT"));
-        if(!set || !get || !set(0) || get()!=0)return Fail("per-window swap interval zero unavailable");
-        set_interval=set; interval=0;
+        if(!set || !get)return Fail("swap interval control unavailable");
+        // A driver setting can keep V-Sync on whatever the game asks for (AMD "Always on").
+        // That is no reason to leave OpenGL: the slow GDI path then arrives unevenly, and
+        // overlays and frame rate tools cannot see it at all. The swap just waits.
+        const bool free_running=set(0) && get()==0;
+        set_interval=free_running?set:nullptr; interval=free_running?0:1;
         glGenFramebuffers(1,&source_fbo);
         if(!source_fbo || glGetError()!=GL_NO_ERROR)return Fail("read framebuffer initialization failed");
         overlay.Prepare();
-        Nv2aGlLog("direct WGL: child context ready, swap interval 0; swap is not monitor delivery");
+        Nv2aGlLog("direct WGL: child context ready, swap interval %d%s; swap is not monitor delivery",interval,free_running?"":" (kept on by the driver)");
         return true;
     }
     bool Blit(unsigned cw,unsigned ch,RECT picture) {

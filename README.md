@@ -6,7 +6,7 @@ An unofficial Windows version of the Xbox game *Grabbed by the Ghoulies* (2003).
 
 **You need your own copy of the game.** Nothing from the game is included. This is a free fan project, not made, approved or supported by Rare or Microsoft.
 
-**[Download the latest version](https://github.com/skeezixmccat-coder/Grabbed-by-the-Ghoulies-windows-port/releases/latest)**: take `Ghoulies-Remastered-1.0.8-Windows-x64.zip` under Assets, not GitHub's automatic source archives.
+**[Download the latest version](https://github.com/skeezixmccat-coder/Grabbed-by-the-Ghoulies-windows-port/releases/latest)**: take `Ghoulies-Remastered-1.0.9-Windows-x64.zip` under Assets, not GitHub's automatic source archives.
 
 ## What you need
 
@@ -15,7 +15,7 @@ An unofficial Windows version of the Xbox game *Grabbed by the Ghoulies* (2003).
 - A disc image (`.iso`) of the **USA** release, English / French / German / Spanish / Italian. Full disc images and game-partition images both work. The launcher checks it and will not start with another version.
 - A controller Windows knows as an Xbox controller, or keyboard and mouse
 
-Tested on one PC only, with Windows 11: fully on an NVIDIA GeForce RTX 5070 Ti, and briefly on the AMD Radeon built into its processor. **Intel graphics and Windows 10 have not been tested.** Reports are welcome.
+Tested by us on one PC only, with Windows 11: fully on an NVIDIA GeForce RTX 5070 Ti, and briefly on the AMD Radeon built into its processor. A player runs it on a ROG Xbox Ally X. **Intel graphics and Windows 10 have not been tested.** Reports are welcome.
 
 ## Start
 
@@ -73,7 +73,7 @@ These are the keys to begin with. Launcher > **Controls** > **Change keys** give
 - Stereo, 5.1 or 3D headphones, with the rooms' own echo
 - All five languages of the disc
 
-"Original look" in the first questions turns the additions off.
+In the first questions, "Original" turns the additions off. "Handheld" keeps the HD look but leaves out ambient occlusion, bounced colour and ray tracing, which cost a small graphics chip the most.
 
 ## Your files
 

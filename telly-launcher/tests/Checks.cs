@@ -62,10 +62,14 @@ static class Checks {
             Ok(w.Page=="setup-done"&&s.RenderScale>1&&s.Widescreen&&s.RayShadows==100&&s.RayBounce==0&&s.FirstPersonFov==124&&File.Exists(s.IsoPath),"answers saved as ordinary settings");Snap("setup-done");
             Click("keys");Ok(w.Page=="keys","keys from the setup");Click("back");Ok(w.Page=="setup-done","and back to the setup");
             Click("back");Ok(w.Page=="home","on to the launcher");
-            Click("advanced");Snap("advanced-setup");Click("setup");Ok(w.Page=="setup-look"&&!Get("answer0").Chosen&&!Get("answer1").Chosen,"setup again, nothing chosen for a returning player");
+            Click("advanced");Snap("advanced-setup");Click("setup");Ok(w.Page=="setup-look"&&!Get("answer0").Chosen&&!Get("answer1").Chosen&&!Get("answer2").Chosen,"setup again, nothing chosen for a returning player");
             w.D.S.Volume=44;Click("next");Click("next");Click("next");s=LaunchCore.ReadSettings(w.D.Config);
             Ok(s.Volume==44&&s.RenderScale>1&&s.RayShadows==100,"without an answer everything stays");
-            Click("back");Click("advanced");Click("setup");Click("answer1");Click("next");Click("answer2");Click("next");Click("answer0");Click("next");Snap("setup-done-pad");s=LaunchCore.ReadSettings(w.D.Config);
+            Click("back");Click("advanced");Click("setup");Click("answer1");Snap("setup-look-handheld");Click("next");Click("next");Click("next");Snap("setup-done-handheld");s=LaunchCore.ReadSettings(w.D.Config);
+            Ok(s.RenderScale==3&&s.AmbientOcclusion==0&&s.BouncedColour==0&&s.RayShadows==0&&s.RayBounce==0&&s.SoftShadows>0&&s.Bloom>0&&s.Contrast>0&&s.Sharpening>0&&s.Anisotropy==16&&s.AntiAliasing=="SMAA"&&s.ReplaceTextures&&s.Widescreen&&s.Volume==44,"handheld leaves out only the costly light effects");
+            Click("back");Click("advanced");Click("setup");Click("answer0");Click("next");Click("next");Click("next");s=LaunchCore.ReadSettings(w.D.Config);var full=Telly.Defaults();
+            Ok(s.AmbientOcclusion==full.AmbientOcclusion&&s.AmbientOcclusion>0&&s.BouncedColour==full.BouncedColour&&s.RenderScale==full.RenderScale,"HD brings them back");
+            Click("back");Click("advanced");Click("setup");Click("answer2");Click("next");Click("answer2");Click("next");Click("answer0");Click("next");Snap("setup-done-pad");s=LaunchCore.ReadSettings(w.D.Config);
             Ok(s.RenderScale==1&&!s.Widescreen&&!s.ReplaceTextures&&s.Bloom==0&&s.RayBounce>0&&s.Volume==44,"original look");
             Click("back");Click("graphics");Click("resettodefault");var d=Telly.Defaults();var now=w.D.S;
             Ok(now.Bloom==d.Bloom&&now.Bloom>0&&now.RenderScale==d.RenderScale&&now.SoftShadows==d.SoftShadows&&now.Widescreen,"reset puts the page back to the defaults");

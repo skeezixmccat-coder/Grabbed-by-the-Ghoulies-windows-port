@@ -1,8 +1,8 @@
-# Known issues, 1.0.8
+# Known issues, 1.0.9
 
 ## Not tested
 - Intel graphics, Windows 10, Windows on ARM, Linux with Wine or Proton, Steam Deck.
-- AMD graphics only briefly, on one Radeon built into a processor.
+- AMD graphics only briefly, on one Radeon built into a processor. A player runs it on a ROG Xbox Ally X.
 - 5.1 was checked by measuring all six channels, not on a real set of speakers.
 
 ## Limits

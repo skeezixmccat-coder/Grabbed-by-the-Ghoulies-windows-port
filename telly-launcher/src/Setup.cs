@@ -82,15 +82,20 @@ internal sealed partial class Telly {
     [System.Runtime.InteropServices.DllImport("xinput1_4.dll")] static extern int XInputGetState(int index,byte[] state);
     static bool PadFound(){try{for(int i=0;i<4;i++)if(XInputGetState(i,new byte[16])==0)return true;}catch(DllNotFoundException){}catch(EntryPointNotFoundException){}return false;}
     bool pad;
+    // HD without the four effects that cost a small graphics chip by far the most. Measured on a Radeon with two cores at 2x:
+    // 153 pictures a second became 32 with ambient occlusion, 50 with bounced colour and 74 with ray-traced shadows; the rest cost little.
+    static void LookHandheld(Settings s){
+        LookHd(s);s.RenderScale=3;s.AmbientOcclusion=s.BouncedColour=s.RayShadows=s.RayBounce=0;
+    }
     static void LookOriginal(Settings s){
         s.RenderScale=1;s.Anisotropy=1;s.AntiAliasing="Off";s.Fxaa=false;s.FineImage=false;s.Widescreen=false;s.ReplaceTextures=false;
         s.AmbientOcclusion=s.SoftShadows=s.BouncedColour=s.Bloom=s.Contrast=s.Sharpening=0;
     }
     void StartSetup(){
         questions=new[]{
-            new Question{Page="setup-look",Heading="How should the game look?",Hint="Not sure? Take HD. You can change your mind at any time.",Names=new[]{"HD","Original"},
-                Texts=new[]{"A sharp widescreen picture with smooth edges, softer shadows and richer light.","Just like on the Xbox, with its own resolution, 4:3 shape and plain lighting."},
-                Set=new Action<Settings>[]{LookHd,LookOriginal}},
+            new Question{Page="setup-look",Heading="How should the game look?",Hint="Not sure? Take HD. You can change your mind at any time.",Names=new[]{"HD","Handheld","Original"},
+                Texts=new[]{"A sharp widescreen picture with smooth edges, softer shadows and richer light.","HD without the most demanding light effects. For handhelds and smaller graphics chips.","Just like on the Xbox, with its own resolution, 4:3 shape and plain lighting."},
+                Set=new Action<Settings>[]{LookHd,LookHandheld,LookOriginal}},
             new Question{Page="setup-rays",Heading="Would you like ray tracing?",Hint="It makes light and shadow more lifelike, but asks a lot of your graphics card.",Names=new[]{"No, thanks","Shadows","Shadows and bounced light"},
                 Texts=new[]{"Best for most PCs. The game still looks great.","Furniture and objects shade each other. For fast graphics cards.","Light also carries colour around the room. For the very fastest graphics cards."},
                 Set=new Action<Settings>[]{s=>{s.RayShadows=s.RayBounce=0;},s=>{s.RayShadows=100;s.RayBounce=0;},s=>{s.RayShadows=100;s.RayBounce=Amounts["RayBounce"];}}},
@@ -130,7 +135,7 @@ internal sealed partial class Telly {
         var q=Array.Find(questions,x=>x.Page==Page);
         Heading(g,q!=null?q.Heading:"All set!",229,205,1012);
         if(q!=null)return;
-        Art.Txt(g,"Picture:  "+(S.RenderScale>1?"HD":"Original")+"          Ray tracing:  "+(S.RayShadows>0?S.RayBounce>0?"shadows and bounced light":"shadows":S.RayBounce>0?"bounced light":"off"),new RectangleF(236,275,1000,44),26,Art.Muted);
+        Art.Txt(g,"Picture:  "+(questions!=null&&questions[0].Answer>=0?questions[0].Names[questions[0].Answer]:S.RenderScale>1?"HD":"Original")+"          Ray tracing:  "+(S.RayShadows>0?S.RayBounce>0?"shadows and bounced light":"shadows":S.RayBounce>0?"bounced light":"off"),new RectangleF(236,275,1000,44),26,Art.Muted);
         for(int i=0;i<Playing.Length;i++){
             int y=330+i*41;
             Art.Txt(g,Playing[i][0],new RectangleF(236,y,430,41),27,Art.Ink,true);Art.TxtFit(g,Playing[i][pad?1:2],new RectangleF(680,y,560,41),27,Art.Plum);
