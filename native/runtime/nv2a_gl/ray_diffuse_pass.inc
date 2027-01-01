@@ -21,12 +21,12 @@ static void diffusePass(GLuint colour,GLuint depth,unsigned w,unsigned h,const C
     glMemoryBarrier(GL_TRANSFORM_FEEDBACK_BARRIER_BIT|GL_SHADER_STORAGE_BARRIER_BIT|GL_TEXTURE_FETCH_BARRIER_BIT|GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
     const float* p=cam.proj;
     auto params=[&](GLuint shader,bool ao,float step=0) {
-        glUseProgram(shader);
-        glUniform4f(0,1.f/p[0],1.f/p[1],p[2],p[3]);
-        glUniform4f(1,float(w),float(h),float(x),float(y));
-        glUniform4f(2,cam.bias[0],cam.bias[1],gain,step);
-        glUniform1i(3,ao?div:n);
-        if (!ao) { glUniform1i(4,div); glUniform1i(5,turn); if (shader==programs[4]) setView(); }
+        UseWithValues(shader);
+        SetValue(0,1.f/p[0],1.f/p[1],p[2],p[3]);
+        SetValue(1,float(w),float(h),float(x),float(y));
+        SetValue(2,cam.bias[0],cam.bias[1],gain,step);
+        SetValue(3,ao?div:n);
+        if (!ao) { SetValue(4,div); SetValue(5,turn); if (shader==programs[4]) setView(); }
     };
     glUseProgram(programs[3]);glDispatchCompute((3033369+127)/128,1,1);
     glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);

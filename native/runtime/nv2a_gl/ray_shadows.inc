@@ -204,14 +204,14 @@ static void dispatch(GLuint colour, GLuint depth, unsigned w, unsigned h, const 
     glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
     static const float longest=[] { const char* e=getenv("GH_RT_LIST"); const float n=float(e?std::max(1,atoi(e)):8192); return getenv("GH_RT_MARK")?-n:n; }();   // triangles looked at in one cell
     auto params=[&](GLuint p) {
-        glUseProgram(p);
-        glUniform4f(0,1.f/proj[0],1.f/proj[1],proj[2],proj[3]);
-        glUniform4f(1,float(w),float(h),float(x),float(y));
-        glUniform4f(2,light[0],light[1],light[2],gain);
-        glUniform1i(3,n); glUniform1i(4,div);
+        UseWithValues(p);
+        SetValue(0,1.f/proj[0],1.f/proj[1],proj[2],proj[3]);
+        SetValue(1,float(w),float(h),float(x),float(y));
+        SetValue(2,light[0],light[1],light[2],gain);
+        SetValue(3,n); SetValue(4,div);
         static const bool ab=getenv("GH_RT_AB")!=nullptr; static const float turns[3]={8192,8193,256};   // measuring: one after the other in one run
         const unsigned long long part=g_nv2a_present_epoch/240%3; static unsigned long long last=9; if (ab && last!=part) { last=part; Nv2aGlLog("RT list variant %.0f begins",turns[part]); }
-        glUniform4f(5,bias?bias[0]:0,bias?bias[1]:0,float(turn),ab?turns[part]:longest);
+        SetValue(5,bias?bias[0]:0,bias?bias[1]:0,float(turn),ab?turns[part]:longest);
     };
     params(programs[1]); setView(); glDispatchCompute((n+63)/64,1,1);
     glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
@@ -224,10 +224,10 @@ static void dispatch(GLuint colour, GLuint depth, unsigned w, unsigned h, const 
         const bool full=i==3;
         if (i<0) params(programs[2]);
         else {
-            glUseProgram(shared[i]);
-            glUniform4f(0,1.f/proj[0],1.f/proj[1],proj[2],proj[3]);
-            glUniform4f(1,float(w),float(h),float(x),float(y));
-            glUniform4f(2,0,gain,0,0); glUniform1i(3,div);
+            UseWithValues(shared[i]);
+            SetValue(0,1.f/proj[0],1.f/proj[1],proj[2],proj[3]);
+            SetValue(1,float(w),float(h),float(x),float(y));
+            SetValue(2,0,gain,0,0); SetValue(3,div);
         }
         glBindImageTexture(0,target,0,GL_FALSE,0,full?GL_READ_WRITE:GL_WRITE_ONLY,fmt);
         glDispatchCompute(((full?w:x)+7)/8,((full?h:y)+7)/8,1);

@@ -1,7 +1,8 @@
-# Known issues, 1.0.7
+# Known issues, 1.0.8
 
 ## Not tested
-- AMD and Intel graphics, Windows 10, Windows on ARM, Linux with Wine or Proton, Steam Deck. The effects were checked against the OpenGL standard, but nobody has run them there yet.
+- Intel graphics, Windows 10, Windows on ARM, Linux with Wine or Proton, Steam Deck.
+- AMD graphics only briefly, on one Radeon built into a processor.
 - 5.1 was checked by measuring all six channels, not on a real set of speakers.
 
 ## Limits

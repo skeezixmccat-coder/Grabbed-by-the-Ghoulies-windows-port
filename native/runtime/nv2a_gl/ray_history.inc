@@ -94,11 +94,11 @@ static GLuint gather(History& k,GLuint fresh,GLuint& distance,unsigned w,unsigne
         m[i][3]=float(t); moved+=t*t;
     }
     const bool usable=k.filled && g_nv2a_present_epoch-k.epoch<=3 && turned>2.8 && moved<60*60;   // not over a cut
-    glUseProgram(program);
-    glUniform4f(0,1.f/cam.proj[0],1.f/cam.proj[1],0,0); glUniform4f(1,float(w),float(h),float(x),float(y));
-    glUniform4f(2,cam.bias[0],cam.bias[1],k.bias[0],k.bias[1]);
-    glUniform4f(3,k.proj[0],k.proj[1],float(1-exp(-dt/0.8)),usable);
-    glUniform1i(4,div); for (int i=0;i<3;i++) glUniform4f(5+i,m[i][0],m[i][1],m[i][2],m[i][3]);
+    UseWithValues(program);
+    SetValue(0,1.f/cam.proj[0],1.f/cam.proj[1],0,0); SetValue(1,float(w),float(h),float(x),float(y));
+    SetValue(2,cam.bias[0],cam.bias[1],k.bias[0],k.bias[1]);
+    SetValue(3,k.proj[0],k.proj[1],float(1-exp(-dt/0.8)),usable);
+    SetValue(4,div); for (int i=0;i<3;i++) SetValue(5+i,m[i][0],m[i][1],m[i][2],m[i][3]);
     glActiveTexture(GL_TEXTURE4); glBindTexture(GL_TEXTURE_2D,distance);
     glActiveTexture(GL_TEXTURE5); glBindTexture(GL_TEXTURE_2D,fresh);
     glActiveTexture(GL_TEXTURE6); glBindTexture(GL_TEXTURE_2D,k.light[0]);

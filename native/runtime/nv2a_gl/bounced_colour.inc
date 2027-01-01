@@ -221,11 +221,11 @@ static void BounceStage(int stage) {   // GH_AO_TIME=1 only: card time of each s
 }
 static int BounceDiv(unsigned h) { return std::max(1u, (h + 1439) / 1440) * 2; }   // at most 720 rows
 static void BounceStep(int i, unsigned w, unsigned h, const float proj[4], float strength, float radius, int view, float stride, bool first_map, GLuint out, GLenum access, GLenum format, unsigned gw, unsigned gh) {
-    glUseProgram(g_bounce_prog[i]);
-    glUniform4f(0, 1.0f / proj[0], 1.0f / proj[1], proj[2], proj[3]);
-    glUniform4f(1, float(w), float(h), float(g_bounce.w), float(g_bounce.h));
-    glUniform4f(2, radius, strength, proj[3] / (1.0f + proj[2]), float(view)); glUniform1i(3, BounceDiv(h));
-    glUniform4f(4, stride, first_map ? 1.0f : 0.0f, 0, 0);
+    UseWithValues(g_bounce_prog[i]);
+    SetValue(0, 1.0f / proj[0], 1.0f / proj[1], proj[2], proj[3]);
+    SetValue(1, float(w), float(h), float(g_bounce.w), float(g_bounce.h));
+    SetValue(2, radius, strength, proj[3] / (1.0f + proj[2]), float(view)); SetValue(3, BounceDiv(h));
+    SetValue(4, stride, first_map ? 1.0f : 0.0f, 0, 0);
     glBindImageTexture(0, out, 0, GL_FALSE, 0, access, format);
     glDispatchCompute((gw + 7) / 8, (gh + 7) / 8, 1);
     glMemoryBarrier(GL_TEXTURE_FETCH_BARRIER_BIT | GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_TEXTURE_UPDATE_BARRIER_BIT);

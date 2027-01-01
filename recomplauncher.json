@@ -1,0 +1,802 @@
+{
+  "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
+  "format": 1,
+  "name": "Ghoulies Remastered",
+  "repo": "skeezixmccat-coder/Grabbed-by-the-Ghoulies-windows-port",
+  "inputs": [
+    {
+      "id": "game",
+      "label": "Your disc image (.iso) of the USA release of Grabbed by the Ghoulies for the original Xbox",
+      "role": "game",
+      "help": "Full disc images and game-partition images both work. European and Japanese discs do not.",
+      "formats": [
+        {
+          "type": "file",
+          "extensions": [
+            "iso"
+          ]
+        }
+      ],
+      "check": {
+        "xdvdfs": "default.xbe"
+      },
+      "dumps": [
+        {
+          "name": "USA",
+          "size": 7825162240,
+          "crc32": "57da0dd6"
+        }
+      ]
+    }
+  ],
+  "prepare": {
+    "program": [
+      "Ghoulies.exe"
+    ],
+    "args": [
+      "--prepare",
+      "--iso={input:game}"
+    ],
+    "label": "Checking your disc and choosing settings for your screen",
+    "done": [
+      "{install}/native-storage/launcher-cache/default.xbe"
+    ]
+  },
+  "start": {
+    "program": [
+      "Ghoulies.exe"
+    ],
+    "args": [
+      "--play",
+      "--iso={input:game}"
+    ],
+    "opens": "game"
+  },
+  "saves": [
+    "{install}/native-storage/native-run/hdd0-partition1/UDATA"
+  ],
+  "system": {
+    "windows": {
+      "version": "10",
+      "graphics": {
+        "opengl": "4.5"
+      }
+    },
+    "minimum": {
+      "os": "64-bit Windows 10 or 11",
+      "gpu": "A graphics card whose driver supports OpenGL 4.5"
+    },
+    "notes": "Tested on one PC only: Windows 11 with an NVIDIA GeForce RTX 5070 Ti. AMD and Intel graphics and Windows 10 have not been tested. Needs a controller Windows knows as an Xbox controller, or keyboard and mouse."
+  },
+  "config": [
+    {
+      "id": "main",
+      "format": "json",
+      "file": [
+        {
+          "path": "{install}/launcher-settings.json"
+        }
+      ]
+    }
+  ],
+  "groups": [
+    {
+      "id": "Advanced",
+      "advanced": true
+    }
+  ],
+  "settings": [
+    {
+      "id": "RenderScale",
+      "label": "Render Resolution",
+      "group": "Picture",
+      "help": "What the game draws at. 1x is the Xbox's own. 8x and higher need a fast graphics card with enough memory.",
+      "choices": [
+        {
+          "label": "1x (640 x 480)",
+          "set": {
+            "RenderScale": "1"
+          }
+        },
+        {
+          "label": "2x (1280 x 960)",
+          "set": {
+            "RenderScale": "2"
+          }
+        },
+        {
+          "label": "3x (1920 x 1440)",
+          "set": {
+            "RenderScale": "3"
+          }
+        },
+        {
+          "label": "4x (2560 x 1920)",
+          "set": {
+            "RenderScale": "4"
+          }
+        },
+        {
+          "label": "5x (3200 x 2400)",
+          "set": {
+            "RenderScale": "5"
+          }
+        },
+        {
+          "label": "6x (3840 x 2880)",
+          "set": {
+            "RenderScale": "6"
+          }
+        },
+        {
+          "label": "8x (5120 x 3840)",
+          "set": {
+            "RenderScale": "8"
+          }
+        },
+        {
+          "label": "10x (6400 x 4800)",
+          "set": {
+            "RenderScale": "10"
+          }
+        },
+        {
+          "label": "12x (7680 x 5760)",
+          "set": {
+            "RenderScale": "12"
+          }
+        }
+      ],
+      "defaults": {
+        "RenderScale": "6"
+      }
+    },
+    {
+      "id": "FrameRate",
+      "label": "Frame Rate Cap",
+      "group": "Picture",
+      "help": "Automatic follows your main display. The original ran at 30.",
+      "choices": [
+        {
+          "label": "Automatic",
+          "set": {
+            "FrameRate": "0"
+          }
+        },
+        {
+          "label": "30 FPS",
+          "set": {
+            "FrameRate": "30"
+          }
+        },
+        {
+          "label": "50 FPS",
+          "set": {
+            "FrameRate": "50"
+          }
+        },
+        {
+          "label": "60 FPS",
+          "set": {
+            "FrameRate": "60"
+          }
+        },
+        {
+          "label": "90 FPS",
+          "set": {
+            "FrameRate": "90"
+          }
+        },
+        {
+          "label": "100 FPS",
+          "set": {
+            "FrameRate": "100"
+          }
+        },
+        {
+          "label": "120 FPS",
+          "set": {
+            "FrameRate": "120"
+          }
+        },
+        {
+          "label": "144 FPS",
+          "set": {
+            "FrameRate": "144"
+          }
+        },
+        {
+          "label": "165 FPS",
+          "set": {
+            "FrameRate": "165"
+          }
+        },
+        {
+          "label": "240 FPS",
+          "set": {
+            "FrameRate": "240"
+          }
+        }
+      ],
+      "defaults": {
+        "FrameRate": "0"
+      }
+    },
+    {
+      "id": "Widescreen",
+      "label": "Widescreen (16:9)",
+      "group": "Picture",
+      "help": "Off is the original 4:3 view.",
+      "choices": [
+        {
+          "label": "On",
+          "set": {
+            "Widescreen": "true"
+          }
+        },
+        {
+          "label": "Off",
+          "set": {
+            "Widescreen": "false"
+          }
+        }
+      ],
+      "defaults": {
+        "Widescreen": "true"
+      }
+    },
+    {
+      "id": "AntiAliasing",
+      "label": "Anti-aliasing",
+      "group": "Picture",
+      "help": "SMAA smooths edges at the render resolution.",
+      "choices": [
+        {
+          "label": "SMAA",
+          "set": {
+            "AntiAliasing": "\"SMAA\""
+          }
+        },
+        {
+          "label": "Off",
+          "set": {
+            "AntiAliasing": "\"Off\""
+          }
+        }
+      ],
+      "defaults": {
+        "AntiAliasing": "\"SMAA\""
+      }
+    },
+    {
+      "id": "Fxaa",
+      "label": "FXAA at Output Size",
+      "group": "Picture",
+      "help": "Use alone or together with SMAA.",
+      "choices": [
+        {
+          "label": "On",
+          "set": {
+            "Fxaa": "true"
+          }
+        },
+        {
+          "label": "Off",
+          "set": {
+            "Fxaa": "false"
+          }
+        }
+      ],
+      "defaults": {
+        "Fxaa": "true"
+      }
+    },
+    {
+      "id": "Anisotropy",
+      "label": "Texture Filtering",
+      "group": "Picture",
+      "help": "Higher values keep angled surfaces clearer in the distance.",
+      "choices": [
+        {
+          "label": "Original",
+          "set": {
+            "Anisotropy": "1"
+          }
+        },
+        {
+          "label": "2x",
+          "set": {
+            "Anisotropy": "2"
+          }
+        },
+        {
+          "label": "4x",
+          "set": {
+            "Anisotropy": "4"
+          }
+        },
+        {
+          "label": "8x",
+          "set": {
+            "Anisotropy": "8"
+          }
+        },
+        {
+          "label": "16x",
+          "set": {
+            "Anisotropy": "16"
+          }
+        }
+      ],
+      "defaults": {
+        "Anisotropy": "16"
+      }
+    },
+    {
+      "id": "FineImage",
+      "label": "Cleaner Final Image",
+      "group": "Picture",
+      "help": "From 2x on: truer light when the picture is scaled down, and smoother dark gradients.",
+      "choices": [
+        {
+          "label": "On",
+          "set": {
+            "FineImage": "true"
+          }
+        },
+        {
+          "label": "Off",
+          "set": {
+            "FineImage": "false"
+          }
+        }
+      ],
+      "defaults": {
+        "FineImage": "true"
+      }
+    },
+    {
+      "id": "ReplaceTextures",
+      "label": "HD Textures",
+      "group": "Picture",
+      "help": "Uses the textures you made with Ghoulies HD Textures.exe in the game's folder. Without them nothing changes.",
+      "choices": [
+        {
+          "label": "On",
+          "set": {
+            "ReplaceTextures": "true"
+          }
+        },
+        {
+          "label": "Off",
+          "set": {
+            "ReplaceTextures": "false"
+          }
+        }
+      ],
+      "defaults": {
+        "ReplaceTextures": "true"
+      }
+    },
+    {
+      "id": "Bloom",
+      "label": "Bloom",
+      "group": "Picture",
+      "help": "Gives bright surfaces a soft glow.",
+      "slider": {
+        "key": "Bloom",
+        "min": 0,
+        "max": 100,
+        "step": 5,
+        "format": "%.0f"
+      },
+      "defaults": {
+        "Bloom": "40"
+      }
+    },
+    {
+      "id": "Contrast",
+      "label": "Contrast",
+      "group": "Picture",
+      "help": "More contrast in the midtones, without changing the tint.",
+      "slider": {
+        "key": "Contrast",
+        "min": 0,
+        "max": 100,
+        "step": 5,
+        "format": "%.0f"
+      },
+      "defaults": {
+        "Contrast": "60"
+      }
+    },
+    {
+      "id": "Sharpening",
+      "label": "Sharpening",
+      "group": "Picture",
+      "help": "Sharpens the finished picture.",
+      "slider": {
+        "key": "Sharpening",
+        "min": 0,
+        "max": 100,
+        "step": 5,
+        "format": "%.0f"
+      },
+      "defaults": {
+        "Sharpening": "60"
+      }
+    },
+    {
+      "id": "PerfOverlay",
+      "label": "Show FPS",
+      "group": "Picture",
+      "help": "Frame rate and frame time. F8 switches it during play.",
+      "choices": [
+        {
+          "label": "On",
+          "set": {
+            "PerfOverlay": "true"
+          }
+        },
+        {
+          "label": "Off",
+          "set": {
+            "PerfOverlay": "false"
+          }
+        }
+      ],
+      "defaults": {
+        "PerfOverlay": "false"
+      }
+    },
+    {
+      "id": "AmbientOcclusion",
+      "label": "Ambient Occlusion",
+      "group": "Light and Shade",
+      "help": "Shading where things touch and in corners.",
+      "slider": {
+        "key": "AmbientOcclusion",
+        "min": 0,
+        "max": 100,
+        "step": 5,
+        "format": "%.0f"
+      },
+      "defaults": {
+        "AmbientOcclusion": "55"
+      }
+    },
+    {
+      "id": "BroadOcclusion",
+      "label": "Broad Ambient Occlusion",
+      "group": "Light and Shade",
+      "help": "Also soft shading across corners and below furniture. Needs ambient occlusion.",
+      "choices": [
+        {
+          "label": "On",
+          "set": {
+            "BroadOcclusion": "true"
+          }
+        },
+        {
+          "label": "Off",
+          "set": {
+            "BroadOcclusion": "false"
+          }
+        }
+      ],
+      "defaults": {
+        "BroadOcclusion": "true"
+      }
+    },
+    {
+      "id": "SoftShadows",
+      "label": "Soft Shadows",
+      "group": "Light and Shade",
+      "help": "Shadows stay sharp at the feet and soften farther away.",
+      "slider": {
+        "key": "SoftShadows",
+        "min": 0,
+        "max": 100,
+        "step": 5,
+        "format": "%.0f"
+      },
+      "defaults": {
+        "SoftShadows": "40"
+      }
+    },
+    {
+      "id": "BouncedColour",
+      "label": "Bounced Colour",
+      "group": "Light and Shade",
+      "help": "Spreads light between visible surfaces. Can brighten dark rooms.",
+      "slider": {
+        "key": "BouncedColour",
+        "min": 0,
+        "max": 100,
+        "step": 5,
+        "format": "%.0f"
+      },
+      "defaults": {
+        "BouncedColour": "40"
+      }
+    },
+    {
+      "id": "RayShadows",
+      "label": "Ray-traced Shadows",
+      "group": "Light and Shade",
+      "help": "Objects in the room shade each other. For fast graphics cards.",
+      "choices": [
+        {
+          "label": "Off",
+          "set": {
+            "RayShadows": "0"
+          }
+        },
+        {
+          "label": "On",
+          "set": {
+            "RayShadows": "100"
+          }
+        }
+      ],
+      "defaults": {
+        "RayShadows": "0"
+      }
+    },
+    {
+      "id": "RayBounce",
+      "label": "Ray-traced Bounced Light",
+      "group": "Light and Shade",
+      "help": "The most expensive setting: 5% costs the same as 100%. 0 is off.",
+      "slider": {
+        "key": "RayBounce",
+        "min": 0,
+        "max": 100,
+        "step": 5,
+        "format": "%.0f"
+      },
+      "defaults": {
+        "RayBounce": "0"
+      }
+    },
+    {
+      "id": "Speakers",
+      "label": "Speakers",
+      "group": "Sound",
+      "help": "3D headphones places sounds around you; it sounds wrong on loudspeakers.",
+      "choices": [
+        {
+          "label": "Automatic",
+          "set": {
+            "Speakers": "0"
+          }
+        },
+        {
+          "label": "Stereo",
+          "set": {
+            "Speakers": "2"
+          }
+        },
+        {
+          "label": "3D headphones",
+          "set": {
+            "Speakers": "3"
+          }
+        },
+        {
+          "label": "5.1 surround",
+          "set": {
+            "Speakers": "6"
+          }
+        }
+      ],
+      "defaults": {
+        "Speakers": "0"
+      }
+    },
+    {
+      "id": "Volume",
+      "label": "Game Volume",
+      "group": "Sound",
+      "help": "The volume of the whole game.",
+      "slider": {
+        "key": "Volume",
+        "min": 0,
+        "max": 100,
+        "step": 5,
+        "format": "%.0f"
+      },
+      "defaults": {
+        "Volume": "100"
+      }
+    },
+    {
+      "id": "RoomEcho",
+      "label": "Room Echo",
+      "group": "Sound",
+      "help": "100 is the room's own echo, 0 removes it.",
+      "slider": {
+        "key": "RoomEcho",
+        "min": 0,
+        "max": 100,
+        "step": 5,
+        "format": "%.0f"
+      },
+      "defaults": {
+        "RoomEcho": "100"
+      }
+    },
+    {
+      "id": "GameFov",
+      "label": "Field of View",
+      "group": "View and Controls",
+      "help": "In degrees. The original is 86.",
+      "slider": {
+        "key": "GameFov",
+        "min": 70,
+        "max": 120,
+        "step": 1,
+        "format": "%.0f"
+      },
+      "defaults": {
+        "GameFov": "86"
+      }
+    },
+    {
+      "id": "FirstPersonFov",
+      "label": "First-person View",
+      "group": "View and Controls",
+      "help": "In degrees, for first person (F3).",
+      "slider": {
+        "key": "FirstPersonFov",
+        "min": 60,
+        "max": 130,
+        "step": 1,
+        "format": "%.0f"
+      },
+      "defaults": {
+        "FirstPersonFov": "124"
+      }
+    },
+    {
+      "id": "StickDeadZone",
+      "label": "Stick Dead Zone",
+      "group": "View and Controls",
+      "help": "For sticks that drift: ignores small movements.",
+      "slider": {
+        "key": "StickDeadZone",
+        "min": 0,
+        "max": 30,
+        "step": 1,
+        "format": "%.0f"
+      },
+      "defaults": {
+        "StickDeadZone": "0"
+      }
+    },
+    {
+      "id": "GameLanguage",
+      "label": "Game Language",
+      "group": "View and Controls",
+      "help": "The game's own text in each language.",
+      "choices": [
+        {
+          "label": "English",
+          "set": {
+            "GameLanguage": "\"en\""
+          }
+        },
+        {
+          "label": "Français",
+          "set": {
+            "GameLanguage": "\"fr\""
+          }
+        },
+        {
+          "label": "Deutsch",
+          "set": {
+            "GameLanguage": "\"de\""
+          }
+        },
+        {
+          "label": "Español",
+          "set": {
+            "GameLanguage": "\"es\""
+          }
+        },
+        {
+          "label": "Italiano",
+          "set": {
+            "GameLanguage": "\"it\""
+          }
+        }
+      ],
+      "defaults": {
+        "GameLanguage": "\"en\""
+      }
+    },
+    {
+      "id": "DirectGpuPresenter",
+      "label": "Direct GPU Presenter",
+      "group": "Advanced",
+      "help": "Turn off if the picture flickers or stays black.",
+      "choices": [
+        {
+          "label": "On",
+          "set": {
+            "DirectGpuPresenter": "true"
+          }
+        },
+        {
+          "label": "Off",
+          "set": {
+            "DirectGpuPresenter": "false"
+          }
+        }
+      ],
+      "defaults": {
+        "DirectGpuPresenter": "true"
+      }
+    },
+    {
+      "id": "CompactDepth",
+      "label": "Compact Depth Uploads",
+      "group": "Advanced",
+      "help": "May reduce an occasional stutter. Leave off if the game hangs at the start.",
+      "choices": [
+        {
+          "label": "On",
+          "set": {
+            "CompactDepth": "true"
+          }
+        },
+        {
+          "label": "Off",
+          "set": {
+            "CompactDepth": "false"
+          }
+        }
+      ],
+      "defaults": {
+        "CompactDepth": "false"
+      }
+    }
+  ],
+  "folders": {
+    "logs": [
+      {
+        "path": "{install}/logs"
+      }
+    ],
+    "screenshots": [
+      {
+        "path": "{install}/screenshots"
+      }
+    ],
+    "install": [
+      {
+        "path": "{install}"
+      }
+    ]
+  },
+  "actions": [
+    {
+      "id": "screenshots",
+      "label": "Open Screenshots",
+      "help": "Pictures taken with F9 or in photo mode (F2).",
+      "open": "screenshots"
+    },
+    {
+      "id": "tools",
+      "label": "Open Game Folder",
+      "help": "Ghoulies.exe opens the full launcher, where you can change the keys. Ghoulies HD Textures.exe makes sharper textures from your disc.",
+      "open": "install"
+    }
+  ],
+  "exit_codes": {
+    "12": "This needs a disc image of the USA release. Choose yours again on the game's page.",
+    "13": "A file of the game is missing. Your antivirus may have removed it: reinstall the game and check there.",
+    "14": "The game could not start. Check that its folder can be written to, and try again.",
+    "15": "The game is still running. Close it first, in Task Manager if you cannot see it."
+  }
+}

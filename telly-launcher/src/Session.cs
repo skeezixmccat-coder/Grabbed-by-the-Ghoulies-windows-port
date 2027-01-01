@@ -26,6 +26,8 @@ internal sealed class Session {
     public bool Pending {get{return menuHash!=null;}}
     public bool Dirty {get{return original!=OnlyValues(S);}}
     public string LastBackup;
+    public int GameCode;      // how the last game ended, and where its logs are
+    public string LastLogs;
     static readonly JavaScriptSerializer Json=new JavaScriptSerializer();
     public Session(string root,bool test) {
         Root=Path.GetFullPath(root);
@@ -61,6 +63,13 @@ internal sealed class Session {
         s.Validate();
         if(menu!=null)LaunchCore.MergeMenu(Decode(menu).Split(new[]{'\n','\r'},StringSplitOptions.RemoveEmptyEntries),s);
         raw=values;baseline=Hash(cfg);menuHash=Hash(menu);S=s;original=OnlyValues(S);Stale=false;
+    }
+    // Nothing chosen yet: the look the first questions recommend. Settings another program already wrote stay.
+    public void FirstSettings() {
+        if(raw.ContainsKey("RenderScale"))return;
+        var all=Json.Deserialize<Dictionary<string,object>>(Json.Serialize(Telly.Defaults()));
+        foreach(var item in raw)all[item.Key]=item.Value;
+        S=Json.Deserialize<Settings>(Json.Serialize(all));S.Validate();
     }
     public bool Changed(){return Hash(Read(Config))!=baseline||Hash(Read(Menu))!=menuHash;}
     static IOException Conflict(){return new IOException("The settings changed in another window. Nothing further was applied. Use Revert to reload before editing.");}
@@ -165,7 +174,7 @@ internal sealed class Session {
         string xbe=await Task.Run(()=>LaunchCore.PrepareDisc(S.IsoPath,Path.Combine(Root,"native-storage","launcher-cache"),S.GameLanguage));
         Apply();
         string logs=Path.Combine(Logs,DateTime.UtcNow.ToString("yyyyMMdd-HHmmss-fff"));
-        Directory.CreateDirectory(logs);
+        Directory.CreateDirectory(logs);LastLogs=logs;
         var snapshot=Json.Deserialize<Settings>(Json.Serialize(S));
         snapshot.IsoPath=Path.GetFileName(S.IsoPath);
         File.WriteAllText(Path.Combine(logs,"settings.json"),Json.Serialize(snapshot),new UTF8Encoding(false));
@@ -174,7 +183,7 @@ internal sealed class Session {
         var info=Target(xbe,Path.Combine(logs,"report.txt"));
         Check();
         state("Game running");
-        int code=await LaunchCore.RunProcess(info,logs);
+        int code=GameCode=await LaunchCore.RunProcess(info,logs);
         // F10 writes its own pending file. Preview it here, commit only on Apply or Play.
         Load();
         if(code!=0&&code!=6)throw new InvalidOperationException("The game stopped (code "+code+")."+Reason(logs)+"\n\nAdvanced → Open logs shows the folder of this run. Its report.txt is what a bug report needs.");

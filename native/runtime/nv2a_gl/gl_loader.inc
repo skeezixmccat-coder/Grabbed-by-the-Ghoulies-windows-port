@@ -60,6 +60,7 @@ PFNGLGETQUERYOBJECTUIVPROC __glewGetQueryObjectuiv = nullptr;
 PFNGLGETSHADERINFOLOGPROC __glewGetShaderInfoLog = nullptr;
 PFNGLGETSHADERIVPROC __glewGetShaderiv = nullptr;
 PFNGLGETUNIFORMLOCATIONPROC __glewGetUniformLocation = nullptr;
+PFNGLGETACTIVEUNIFORMPROC __glewGetActiveUniform = nullptr;
 PFNGLLINKPROGRAMPROC __glewLinkProgram = nullptr;
 PFNGLMULTIDRAWARRAYSPROC __glewMultiDrawArrays = nullptr;
 PFNGLSHADERSOURCEPROC __glewShaderSource = nullptr;
@@ -171,6 +172,7 @@ void LoadGlFunctions() {
     __glewGetShaderInfoLog = reinterpret_cast<PFNGLGETSHADERINFOLOGPROC>(Load("glGetShaderInfoLog"));
     __glewGetShaderiv = reinterpret_cast<PFNGLGETSHADERIVPROC>(Load("glGetShaderiv"));
     __glewGetUniformLocation = reinterpret_cast<PFNGLGETUNIFORMLOCATIONPROC>(Load("glGetUniformLocation"));
+    __glewGetActiveUniform = reinterpret_cast<PFNGLGETACTIVEUNIFORMPROC>(Load("glGetActiveUniform"));
     __glewLinkProgram = reinterpret_cast<PFNGLLINKPROGRAMPROC>(Load("glLinkProgram"));
     __glewMultiDrawArrays = reinterpret_cast<PFNGLMULTIDRAWARRAYSPROC>(Load("glMultiDrawArrays"));
     __glewShaderSource = reinterpret_cast<PFNGLSHADERSOURCEPROC>(Load("glShaderSource"));

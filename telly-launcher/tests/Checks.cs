@@ -217,6 +217,42 @@ static class Checks {
             w.Busy=false;w.Close();
         }
     }
+    // The start without a window, as other launchers use it, with the stand-in for the game.
+    static void Alone(string iso){
+        string root=Path.Combine(fixture,"alone"),native=Path.Combine(root,"build","native"),cfg=Path.Combine(root,"launcher-settings.json"),bad=Path.Combine(root,"bad.iso");
+        Directory.CreateDirectory(native);File.WriteAllText(Path.Combine(root,"fixture.tag"),"test");File.WriteAllText(bad,"invalid");
+        Environment.SetEnvironmentVariable("RECOMPLAUNCHER","1");
+        try{
+            Ok(Unattended.Run(new[]{"--play","--iso="+iso},root)==Unattended.Missing,"without a window: missing game files have their own code");
+            File.Copy(Path.Combine(here,"tests","Dummy.exe"),Path.Combine(native,"ghoulies-native.exe"));File.WriteAllText(Path.Combine(native,"ghoulies_runtime.dll"),"x");
+            Ok(Unattended.Run(new[]{"--prepare","--iso="+bad},root)==Unattended.Disc&&!File.Exists(cfg),"without a window: wrong disc refused, nothing saved");
+            Ok(Unattended.Run(new[]{"--play","--nonsense"},root)==Unattended.Failed,"without a window: unknown argument refused");
+            File.WriteAllText(cfg,"{\"Volume\":70}");
+            Ok(Unattended.Run(new[]{"--prepare","--iso="+iso},root)==0,"without a window: prepared");
+            var s=LaunchCore.ReadSettings(cfg);var d=Telly.Defaults();
+            Ok(s.Volume==70&&s.RenderScale==d.RenderScale&&s.Bloom==d.Bloom&&s.RayBounce==0&&s.RayShadows==0&&s.IsoPath==iso,"first settings are HD and keep what was set before");
+            string once=Digest(cfg);Ok(Unattended.Run(new[]{"--prepare","--iso="+iso},root)==0&&Digest(cfg)==once,"a second time changes nothing");
+            Ok(Unattended.Run(new[]{"--play","--iso",iso},root)==0,"without a window: played, normal end is 0");
+            s=LaunchCore.ReadSettings(cfg);
+            Ok(s.Volume==56&&s.RoomEcho==67&&s.RayShadows==100&&!File.Exists(Path.Combine(root,"in-game-settings.txt")),"what F10 changed is in the settings afterwards");
+            var env=File.ReadAllLines(Path.Combine(native,"dummy.args"));
+            Ok(env.Contains("GH_ISO_PATH="+iso)&&env.Contains("GH_VOLUME=70")&&!env.Any(x=>x.StartsWith("GH_STORAGE_NAME=")),"the game got the disc and the settings");
+            Ok(Unattended.Run(new[]{"--play"},root)==0,"without --iso the last disc is used");
+            // Every setting recomplauncher.json names exists, and every value it can write is accepted.
+            var json=new JavaScriptSerializer();var file=json.Deserialize<Dictionary<string,object>>(File.ReadAllText(Path.Combine(here,"..","recomplauncher.json")));int tried=0;
+            foreach(Dictionary<string,object> row in (System.Collections.ArrayList)file["settings"]){
+                var values=new List<KeyValuePair<string,string>>();
+                foreach(var x in (Dictionary<string,object>)row["defaults"])values.Add(new KeyValuePair<string,string>(x.Key,(string)x.Value));
+                if(row.ContainsKey("choices"))foreach(Dictionary<string,object> c in (System.Collections.ArrayList)row["choices"])foreach(var x in (Dictionary<string,object>)c["set"])values.Add(new KeyValuePair<string,string>(x.Key,(string)x.Value));
+                else{var sl=(Dictionary<string,object>)row["slider"];foreach(string end in new[]{"min","max"})values.Add(new KeyValuePair<string,string>((string)sl["key"],sl[end].ToString()));}
+                foreach(var v in values){
+                    if(typeof(Settings).GetField(v.Key)==null)throw new Exception("recomplauncher.json names an unknown setting: "+v.Key);
+                    var got=json.Deserialize<Settings>("{\""+v.Key+"\":"+v.Value+"}");var field=typeof(Settings).GetField(v.Key);var before=field.GetValue(got);got.Validate();if(!before.Equals(field.GetValue(got)))throw new Exception("recomplauncher.json value not taken: "+v.Key+"="+v.Value);tried++;
+                }
+            }
+            Ok(tried>90,"recomplauncher.json: all "+tried+" setting values are known and valid");
+        }finally{Environment.SetEnvironmentVariable("RECOMPLAUNCHER",null);}
+    }
     [STAThread] static int Main(){
         Application.EnableVisualStyles();Application.SetCompatibleTextRenderingDefault(false);
         Application.SetUnhandledExceptionMode(UnhandledExceptionMode.ThrowException);
@@ -235,6 +271,7 @@ static class Checks {
             Ok(Session.FindRoot(beside)==beside,"launcher beside a game uses that game");
             Ok(live.Hd().Arguments=="--iso "+LaunchCore.Quote(iso),"HD plan");
             foreach(var lang in GameLanguages.Codes)Ok(Session.Inspect(iso,lang).Supported,"ISO "+lang);
+            Alone(iso);
             Ok(Settings.RateFor(59)==60&&Settings.RateFor(143)==144&&Settings.RateFor(119)==120&&Settings.RateFor(240)==240&&Settings.RateFor(0)==60,"automatic cap boundaries");
             string cfg=Path.Combine(fixture,"launcher-settings.json");
             var json=new JavaScriptSerializer();

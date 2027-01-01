@@ -272,7 +272,7 @@ static bool meshInit() {
     return true;
 }
 static const float* viewRows() { static const float same[12]={1,0,0,0, 0,1,0,0, 0,0,1,0}; return current ? current->m : same; }
-static void setView() { const float* m=viewRows(); for (int i=0;i<3;i++) glUniform4f(8+i,m[4*i],m[4*i+1],m[4*i+2],m[4*i+3]); }
+static void setView() { const float* m=viewRows(); for (int i=0;i<3;i++) SetValue(8+i,m[4*i],m[4*i+1],m[4*i+2],m[4*i+3]); }
 // In a new room nothing is known yet. What stands unturned there has the camera's own
 // directions, and those are roughly the title's: the light's direction depends on it.
 static const Seen* firstView() {
@@ -327,7 +327,7 @@ static unsigned settle(const Camera& cam) {
         glBindBuffer(GL_SHADER_STORAGE_BUFFER,lists[1]); glBufferData(GL_SHADER_STORAGE_BUFFER,written*4,targets.data(),GL_STREAM_DRAW);
         glBindBufferRange(GL_SHADER_STORAGE_BUFFER,0,buffers[0],0,bytes[0]); glBindBufferRange(GL_SHADER_STORAGE_BUFFER,1,lists[0],0,GLsizeiptr(kKept+maxTriangles)*48); glBindBufferRange(GL_SHADER_STORAGE_BUFFER,2,lists[1],0,written*4);
         glMemoryBarrier(GL_TRANSFORM_FEEDBACK_BARRIER_BIT|GL_SHADER_STORAGE_BARRIER_BIT);
-        glUseProgram(programs[10]); glUniform4f(0,1.f/cam.proj[0],1.f/cam.proj[1],0,0); glUniform4f(2,cam.bias[0],cam.bias[1],0,0); glUniform1i(3,written); setView();
+        UseWithValues(programs[10]); SetValue(0,1.f/cam.proj[0],1.f/cam.proj[1],0,0); SetValue(2,cam.bias[0],cam.bias[1],0,0); SetValue(3,written); setView();
         glDispatchCompute((written+63)/64,1,1); glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
     }
     if (!alive.empty()) { glBindBuffer(GL_SHADER_STORAGE_BUFFER,lists[2]); glBufferData(GL_SHADER_STORAGE_BUFFER,alive.size()*4,alive.data(),GL_STREAM_DRAW); }

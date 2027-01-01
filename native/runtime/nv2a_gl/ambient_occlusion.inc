@@ -88,6 +88,27 @@ static bool AoReadCamera(const uint32_t (*constants)[4], float out[4]) {
     out[0] = m[0][0]; out[1] = m[1][1]; out[2] = m[2][2]; out[3] = m[2][3];
     return true;
 }
+// A value an effect declares at a fixed place but does not use should be ignored
+// when it is set. AMD's driver reports an invalid operation instead, which stops
+// the game. So only the places the finished program really uses are written.
+static unsigned g_value_places = 0;
+static void UseWithValues(GLuint program) {
+    static std::unordered_map<GLuint, unsigned> known;
+    glUseProgram(program);
+    auto it = known.find(program);
+    if (it == known.end()) {
+        unsigned places = 0; GLint count = 0; glGetProgramiv(program, GL_ACTIVE_UNIFORMS, &count);
+        for (GLint i = 0; i < count; ++i) {
+            char name[128] = {}; GLint size = 0; GLenum type = 0; glGetActiveUniform(program, GLuint(i), sizeof name, nullptr, &size, &type, name);
+            const GLint at = glGetUniformLocation(program, name);   // -1 for members of a block
+            for (GLint k = 0; at >= 0 && k < size && at + k < 32; ++k) places |= 1u << (at + k);
+        }
+        it = known.emplace(program, places).first;
+    }
+    g_value_places = it->second;
+}
+static void SetValue(int at, float x, float y, float z, float w) { if (g_value_places >> at & 1) glUniform4f(at, x, y, z, w); }
+static void SetValue(int at, int v) { if (g_value_places >> at & 1) glUniform1i(at, v); }
 static GLuint AoProgram(const char* body, const char* what) {
     static const char* head = R"GLSL(#version 430
 layout(local_size_x = 8, local_size_y = 8) in;
@@ -300,12 +321,12 @@ static void AoRun(GLuint colour, GLuint depth, unsigned w, unsigned h, const flo
     struct Layer { const AoTargets& a; int div; float radius, steps, reach, thin; };
     const Layer contact{t, div, radius, 5, 0.15f, 0}, room{wide, div * 2, broad, 8, 0.40f, 1};
     auto run = [&](const Layer& l, int i, GLuint out, GLenum access, GLenum format, unsigned gw, unsigned gh) {
-        glUseProgram(prog[i]);
-        glUniform4f(0, 1.0f / proj[0], 1.0f / proj[1], proj[2], proj[3]);
-        glUniform4f(1, float(w), float(h), float(l.a.w), float(l.a.h));
+        UseWithValues(prog[i]);
+        SetValue(0, 1.0f / proj[0], 1.0f / proj[1], proj[2], proj[3]);
+        SetValue(1, float(w), float(h), float(l.a.w), float(l.a.h));
         const float far_plane = proj[3] / (1.0f + proj[2]);
-        glUniform4f(2, l.radius, strength, far_plane, float(view)); glUniform1i(3, l.div);
-        glUniform4f(4, l.steps, l.reach, l.thin, 0);
+        SetValue(2, l.radius, strength, far_plane, float(view)); SetValue(3, l.div);
+        SetValue(4, l.steps, l.reach, l.thin, 0);
         glBindImageTexture(0, out, 0, GL_FALSE, 0, access, format);
         glDispatchCompute((gw + 7) / 8, (gh + 7) / 8, 1);
         glMemoryBarrier(GL_TEXTURE_FETCH_BARRIER_BIT | GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);

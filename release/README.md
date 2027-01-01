@@ -1,4 +1,4 @@
-# Ghoulies Remastered 1.0.7
+# Ghoulies Remastered 1.0.8
 
 An unofficial Windows version of the Xbox game *Grabbed by the Ghoulies* (2003). It runs the original game code from your own disc image, with its own Windows graphics, sound and input behind it.
 
@@ -11,7 +11,7 @@ An unofficial Windows version of the Xbox game *Grabbed by the Ghoulies* (2003).
 - A disc image (`.iso`) of the **USA** release, English / French / German / Spanish / Italian. Full disc images and game-partition images both work. The launcher checks it and will not start with another version.
 - A controller Windows knows as an Xbox controller, or keyboard and mouse
 
-Tested on one PC only: Windows 11 with an NVIDIA GeForce RTX 5070 Ti. **AMD and Intel graphics and Windows 10 have not been tested.** Reports are welcome.
+Tested on one PC only, with Windows 11: fully on an NVIDIA GeForce RTX 5070 Ti, and briefly on the AMD Radeon built into its processor. **Intel graphics and Windows 10 have not been tested.** Reports are welcome.
 
 ## Start
 
@@ -21,6 +21,12 @@ Tested on one PC only: Windows 11 with an NVIDIA GeForce RTX 5070 Ti. **AMD and 
 4. Answer three questions (look, ray tracing, controller or keyboard) and press **Play**.
 
 The first start prepares every effect in the game so that play does not stutter later. It shows its progress and takes about half a minute on a fast PC, longer on others. It happens again after a graphics driver update, and when ray tracing is first used.
+
+## With RecompLauncher (optional)
+
+[RecompLauncher](https://recomplauncher.com) can install the game, ask for your disc image and start it without opening this launcher. Most settings are then on the game's page there; your own keys are still changed here, in `Ghoulies.exe`. Both use the same saves and settings.
+
+To start the game from a shortcut or another program: `Ghoulies.exe --play --iso=DISC`. Without `--iso` it uses the disc of the last time.
 
 ## HD textures (optional)
 
