@@ -1,4 +1,4 @@
-# Known issues, 1.0.10
+# Known issues, 1.0.11
 
 ## Not tested
 - Intel graphics, Windows 10, Windows on ARM, Linux with Wine or Proton, Steam Deck.
@@ -6,7 +6,7 @@
 - 5.1 was checked by measuring all six channels, not on a real set of speakers.
 
 ## Limits
-- Only the USA release works. European, Japanese and changed discs are refused.
+- Only the USA release works, as an untouched copy or shrunk with extract-xiso. European, Japanese and otherwise changed discs are refused.
 - On ultrawide screens the picture stays 16:9 with bars at the sides.
 - Resolution, frame rate cap, widescreen and language can only be changed in the launcher.
 - Keyboard keys can be changed in the launcher, controller buttons cannot. The game always shows controller buttons.

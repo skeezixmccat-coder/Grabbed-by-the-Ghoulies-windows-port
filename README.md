@@ -6,7 +6,7 @@ An unofficial Windows version of the Xbox game *Grabbed by the Ghoulies* (2003).
 
 **You need your own copy of the game.** Nothing from the game is included. This is a free fan project, not made, approved or supported by Rare or Microsoft.
 
-**[Download the latest version](https://github.com/skeezixmccat-coder/Grabbed-by-the-Ghoulies-windows-port/releases/latest)**: take `Ghoulies-Remastered-1.0.10-Windows-x64.zip` under Assets, not GitHub's automatic source archives.
+**[Download the latest version](https://github.com/skeezixmccat-coder/Grabbed-by-the-Ghoulies-windows-port/releases/latest)**: take `Ghoulies-Remastered-1.0.11-Windows-x64.zip` under Assets, not GitHub's automatic source archives.
 
 ## What you need
 

@@ -100,7 +100,7 @@ public sealed class DiscInfo {
             using (var f = new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.Read)) {
                 byte[] xbe = LaunchCore.ReadExecutable(f);
                 info.Supported = LaunchCore.Hash(xbe) == LaunchCore.XbeHash;
-                info.Message = Describe(xbe);
+                info.Message = Describe(xbe)+(info.Supported?"":LaunchCore.Differs(xbe));
             }
         } catch (Exception e) {
             if (!(e is IOException || e is InvalidDataException || e is UnauthorizedAccessException || e is ArgumentException || e is NotSupportedException || e is System.Security.SecurityException)) throw;
@@ -142,6 +142,16 @@ public static class LaunchCore {
     // HD replacements: PNGs named after a dumped texture's hash, 2x (or any whole multiple) its size.
     public static string TextureReplaceFolder(string root) { return Path.Combine(root,"textures","replace"); }
     public const string XbeHash = "a2a5bbe51ecc11392612bad30ee4238b796d4d0ed7262e7d23dc4120388294b1";
+    // An untouched disc has this program file. Tools that shrink disc images, such as extract-xiso, change one
+    // byte of it on their way: the check that the game runs from a real disc, which has no meaning here. The port
+    // was made from a disc image like that, so the same byte is changed in memory. Any other difference is refused.
+    public const string UntouchedXbeHash = "b3fba620caddf0b440127b15d6355b9536aad589d190c027e2e5db4ea133a02c";
+    public const int MediaCheckAt = 0x14106f;
+    public static byte[] Normalize(byte[] xbe) {
+        if (xbe.Length > MediaCheckAt && xbe[MediaCheckAt] == 0x7d && Hash(xbe) == UntouchedXbeHash) xbe[MediaCheckAt] = 0xeb;
+        return xbe;
+    }
+    public static string Differs(byte[] xbe) { return " Its program file is not the one this port supports (checksum "+Hash(xbe).Substring(0,8)+")."; }
     // A virus scanner may hold a new file for a moment. Try again for up to two seconds.
     public static void Patiently(Action a) {
         for(int i=0;;i++) try { a(); return; } catch(IOException) { if(i>=40) throw; } catch(UnauthorizedAccessException) { if(i>=40) throw; } finally { if(i>0) System.Threading.Thread.Sleep(50); }
@@ -237,7 +247,7 @@ public static class LaunchCore {
         if (entry==null) throw new InvalidDataException("This image has no default.xbe in its root directory.");
         if (entry.IsDirectory || entry.Length == 0 || entry.Length > 64 * 1024 * 1024)
             throw new InvalidDataException("Invalid default.xbe entry.");
-        return ReadAt(disc,entry.Position,(int)entry.Length);
+        return Normalize(ReadAt(disc,entry.Position,(int)entry.Length));
     }
     // Any file of the disc by its path, such as font/007803f4.
     public static byte[] ReadFile(Stream disc, string path) {
@@ -260,7 +270,7 @@ public static class LaunchCore {
         byte[] xbe;
         using (var f = new FileStream(iso,FileMode.Open,FileAccess.Read,FileShare.Read)) {
             xbe=ReadExecutable(f);
-            if (Hash(xbe) != XbeHash) throw new InvalidDataException(DiscInfo.Describe(xbe)+"\n\nThis build only runs the USA release it was made and tested with. No game files were changed.");
+            if (Hash(xbe) != XbeHash) throw new InvalidDataException(DiscInfo.Describe(xbe)+Differs(xbe)+"\n\nThis build only runs the USA release it was made and tested with. No game files were changed.");
             if (!HasGameLanguage(f,gameLanguage))
                 throw new InvalidDataException("This game image is missing the "+GameLanguages.DisplayName(gameLanguage)+" text. Choose English or use the complete multilingual USA game image.");
         }

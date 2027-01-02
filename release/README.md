@@ -1,4 +1,4 @@
-# Ghoulies Remastered 1.0.10
+# Ghoulies Remastered 1.0.11
 
 An unofficial Windows version of the Xbox game *Grabbed by the Ghoulies* (2003). It runs the original game code from your own disc image, with its own Windows graphics, sound and input behind it.
 

@@ -224,6 +224,39 @@ static class Checks {
         }
     }
     // The start without a window, as other launchers use it, with the stand-in for the game.
+    // A tiny disc image with nothing but a program file, at the start or after a video partition.
+    static string Image(string name,byte[] xbe,long start){
+        string path=Path.Combine(fixture,name);
+        using(var f=File.Create(path)){
+            f.SetLength(start+64*2048+xbe.Length);var head=new byte[2048];var sign=System.Text.Encoding.ASCII.GetBytes("MICROSOFT*XBOX*MEDIA");
+            sign.CopyTo(head,0);sign.CopyTo(head,0x7ec);BitConverter.GetBytes(40u).CopyTo(head,20);BitConverter.GetBytes(2048u).CopyTo(head,24);
+            f.Position=start+32*2048;f.Write(head,0,2048);
+            var dir=new byte[2048];for(int i=0;i<dir.Length;++i)dir[i]=0xff;var file="default.xbe";
+            new byte[4].CopyTo(dir,0);BitConverter.GetBytes(64u).CopyTo(dir,4);BitConverter.GetBytes((uint)xbe.Length).CopyTo(dir,8);dir[12]=0x80;dir[13]=(byte)file.Length;
+            System.Text.Encoding.ASCII.GetBytes(file).CopyTo(dir,14);f.Position=start+40*2048;f.Write(dir,0,2048);
+            f.Position=start+64*2048;f.Write(xbe,0,xbe.Length);
+        }
+        return path;
+    }
+    static void Untouched(string iso){
+        byte[] known;using(var f=File.OpenRead(iso))known=LaunchCore.ReadExecutable(f);
+        Ok(LaunchCore.Hash(known)==LaunchCore.XbeHash,"the known program file");
+        var plain=(byte[])known.Clone();plain[LaunchCore.MediaCheckAt]=0x7d;
+        Ok(LaunchCore.Hash(plain)==LaunchCore.UntouchedXbeHash,"undoing the one byte gives the untouched program file");
+        foreach(long start in LaunchCore.PartitionOffsets){
+            string image=Image("untouched.iso",plain,start),before=Digest(image),cache=Path.Combine(fixture,"untouched-cache");
+            Ok(DiscInfo.Inspect(image).Supported,"untouched disc accepted, game partition at "+start.ToString("x"));
+            Ok(Digest(LaunchCore.PrepareDisc(image,cache))==LaunchCore.XbeHash&&Digest(image)==before,"the game gets the program file it was made with and the image is not written to");
+            Directory.Delete(cache,true);File.Delete(image);
+        }
+        foreach(int at in new[]{0x2000,LaunchCore.MediaCheckAt,known.Length-1}) foreach(var from in new[]{known,plain}){
+            var odd=(byte[])from.Clone();odd[at]^=0x55;string image=Image("changed.iso",odd,0);var info=DiscInfo.Inspect(image);bool refused=false;
+            try{LaunchCore.PrepareDisc(image,Path.Combine(fixture,"changed-cache"));}catch(InvalidDataException){refused=true;}
+            Ok(!info.Supported&&refused&&info.Message.Contains(Digest(image,64*2048).Substring(0,8))&&!Directory.Exists(Path.Combine(fixture,"changed-cache")),"any other change refused, with its checksum: "+at.ToString("x"));
+            File.Delete(image);
+        }
+    }
+    static string Digest(string file,int from){return LaunchCore.Hash(File.ReadAllBytes(file).Skip(from).ToArray());}
     static void Alone(string iso){
         string root=Path.Combine(fixture,"alone"),native=Path.Combine(root,"build","native"),cfg=Path.Combine(root,"launcher-settings.json"),bad=Path.Combine(root,"bad.iso");
         Directory.CreateDirectory(native);File.WriteAllText(Path.Combine(root,"fixture.tag"),"test");File.WriteAllText(bad,"invalid");
@@ -277,6 +310,7 @@ static class Checks {
             Ok(Session.FindRoot(beside)==beside,"launcher beside a game uses that game");
             Ok(live.Hd().Arguments=="--iso "+LaunchCore.Quote(iso),"HD plan");
             foreach(var lang in GameLanguages.Codes)Ok(Session.Inspect(iso,lang).Supported,"ISO "+lang);
+            Untouched(iso);
             Alone(iso);
             Ok(Settings.RateFor(59)==60&&Settings.RateFor(143)==144&&Settings.RateFor(119)==120&&Settings.RateFor(240)==240&&Settings.RateFor(0)==60,"automatic cap boundaries");
             string cfg=Path.Combine(fixture,"launcher-settings.json");

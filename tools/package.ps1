@@ -1,6 +1,6 @@
 # Makes the two release ZIPs from finished builds. Only what is listed here goes in.
 # powershell -File tools\package.ps1 -Out FOLDER [-Runtime FOLDER with ghoulies-native.exe and ghoulies_runtime.dll] [-Models FOLDER]
-param([Parameter(Mandatory)][string]$Out,[string]$Runtime,[string]$Models,[string]$Version='1.0.10')
+param([Parameter(Mandatory)][string]$Out,[string]$Runtime,[string]$Models,[string]$Version='1.0.11')
 $ErrorActionPreference='Stop'
 $project=Split-Path -Parent $PSScriptRoot
 if(!$Runtime){$Runtime=Join-Path $project 'build\native'}
