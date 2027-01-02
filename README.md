@@ -8,6 +8,30 @@ An unofficial Windows version of the Xbox game *Grabbed by the Ghoulies* (2003).
 
 **[Download the latest version](https://github.com/skeezixmccat-coder/Grabbed-by-the-Ghoulies-windows-port/releases/latest)**: take `Ghoulies-Remastered-1.0.11-Windows-x64.zip` under Assets, not GitHub's automatic source archives.
 
+## Screenshots
+
+<table>
+  <tr>
+    <td width="50%"><a href="https://github.com/user-attachments/assets/5f45d94e-63e3-4151-ab99-07eb9880e15b"><img width="100%" alt="Baron von Ghoul in his golden bathroom, seen in first person" src="https://github.com/user-attachments/assets/5f45d94e-63e3-4151-ab99-07eb9880e15b" /></a></td>
+    <td width="50%"><a href="https://github.com/user-attachments/assets/d4a39cb5-0aeb-4c8b-8a4d-941b5117b53f"><img width="100%" alt="Zombies in the icy freezer, seen in first person" src="https://github.com/user-attachments/assets/d4a39cb5-0aeb-4c8b-8a4d-941b5117b53f" /></a></td>
+  </tr>
+  <tr>
+    <td width="50%"><a href="https://github.com/user-attachments/assets/63c3ce07-8dd8-47fc-8dee-355d8b1e73a4"><img width="100%" alt="Baron von Ghoul, glowing red, holds his propeller staff in a blue room with long shadows" src="https://github.com/user-attachments/assets/63c3ce07-8dd8-47fc-8dee-355d8b1e73a4" /></a></td>
+    <td width="50%"><a href="https://github.com/user-attachments/assets/62142076-80f1-4d07-aa64-923adc430cbe"><img width="100%" alt="The chef with her giant wooden spoon faces a pack of imps while Cooper sits in a dog bowl" src="https://github.com/user-attachments/assets/62142076-80f1-4d07-aa64-923adc430cbe" /></a></td>
+  </tr>
+  <tr>
+    <td width="50%"><a href="https://github.com/user-attachments/assets/ad6b1567-f3ca-46da-8334-8b559555e4b5"><img width="100%" alt="The statue of Baron von Ghoul under a cloudy night sky" src="https://github.com/user-attachments/assets/ad6b1567-f3ca-46da-8334-8b559555e4b5" /></a></td>
+    <td width="50%"><a href="https://github.com/user-attachments/assets/f555197f-2f87-4bdb-a8e8-bf7256437636"><img width="100%" alt="A chandelier lights a green hall, seen from above" src="https://github.com/user-attachments/assets/f555197f-2f87-4bdb-a8e8-bf7256437636" /></a></td>
+  </tr>
+</table>
+
+| All effects off | All effects on |
+|---|---|
+| <a href="https://github.com/user-attachments/assets/8d8dd024-0c17-472c-878b-4a192af2d9c0"><img width="100%" alt="Lighthouse, all effects off" src="https://github.com/user-attachments/assets/8d8dd024-0c17-472c-878b-4a192af2d9c0" /></a> | <a href="https://github.com/user-attachments/assets/3e62b3b6-b3ce-442f-a522-b201e6b4bedb"><img width="100%" alt="Lighthouse, all effects on" src="https://github.com/user-attachments/assets/3e62b3b6-b3ce-442f-a522-b201e6b4bedb" /></a> |
+| <a href="https://github.com/user-attachments/assets/1d7a1a22-882e-4adf-8fcc-938ec22016a5"><img width="100%" alt="Moonlit hallway, all effects off" src="https://github.com/user-attachments/assets/1d7a1a22-882e-4adf-8fcc-938ec22016a5" /></a> | <a href="https://github.com/user-attachments/assets/3c23b772-14b2-4290-bf16-a68418fdb35e"><img width="100%" alt="Moonlit hallway, all effects on" src="https://github.com/user-attachments/assets/3c23b772-14b2-4290-bf16-a68418fdb35e" /></a> |
+
+Click a picture to see it in full size. There are more, and the story behind the project, on the [1.0.7 release page](https://github.com/skeezixmccat-coder/Grabbed-by-the-Ghoulies-windows-port/releases/tag/v1.0.7).
+
 ## What you need
 
 - 64-bit Windows 10 or 11
